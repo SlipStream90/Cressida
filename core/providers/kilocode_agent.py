@@ -112,13 +112,21 @@ def _fallback_kilocode_locations() -> list[Path]:
         "kilo.exe", "kilo.cmd", "kilo.ps1", "kilo",
         "kilocode.exe", "kilocode.cmd", "kilocode.ps1", "kilocode",
     )
+    npm_global = home / "AppData" / "Roaming" / "npm"
     dirs = [
         home / ".local" / "bin",
         home / "bin",
-        home / "AppData" / "Roaming" / "npm",   # npm global on Windows
+        npm_global,                             # npm global on Windows
         Path("/usr/local/bin"),
         Path("/opt/homebrew/bin"),
     ]
+    # The real binary, when npm's bin shim is missing. Observed locally: the
+    # package (@kilocode/cli-windows-x64 7.5.9) was installed and `kilo` ran
+    # fine from its own launcher, but no kilo/kilo.cmd existed in npm's bin
+    # directory, so every lookup above failed and Cressida reported Kilo as
+    # not installed. The platform suffix varies, hence the glob.
+    for pkg_bin in sorted(npm_global.glob("node_modules/@kilocode/cli-*/bin")):
+        dirs.append(pkg_bin)
     return [d / n for d in dirs for n in names]
 
 

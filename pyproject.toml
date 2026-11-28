@@ -29,10 +29,11 @@ gemini = ["google-genai"]
 groq = ["groq"]
 all = ["anthropic", "openai", "google-genai", "groq"]
 # `pip install -e ".[dev]"` to run the suite. Both were previously undeclared
-# and happened to be present in the author's environment; on an interpreter
-# without pytest-asyncio the async tests do not fail, they are collected and
-# never awaited, so the five mission-DAG integration tests and the three
-# gemini streaming tests reported as "passing" while testing nothing.
+# while being required to run it at all. On the supported interpreter
+# (3.13, where this package is installed) they are present and the suite is
+# green; the risk is a fresh checkout, where pytest-asyncio's absence does not
+# fail the async tests — they are collected, never awaited, and pass without
+# executing.
 dev = ["pytest", "pytest-asyncio"]
 
 [project.scripts]

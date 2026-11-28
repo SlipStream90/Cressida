@@ -308,3 +308,81 @@ def test_a_response_without_structured_output_still_returns_the_result_text():
     from cressida.core.providers.claude_cli_agent import ClaudeCLIAgent
 
     assert ClaudeCLIAgent._extract_result_text({"result": "plain text"}) == "plain text"
+
+
+# ── A structured verdict survives into the artifact, for resume ─────────────
+
+
+def _coordinator():
+    from cressida.core.events import EventBus
+    from cressida.core.registry import AgentRegistry
+    from cressida.memory.system import MemorySystem
+
+    return Coordinator(AgentRegistry(), EventBus(), MemorySystem())
+
+
+def test_a_structured_verdict_is_written_out_as_json(monkeypatch, tmp_path):
+    """Requesting a schema stops BOND writing its own decision file, and
+    task.output is not persisted — so without this a resumed mission would
+    have no JSON decision to fall back to."""
+    monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path))
+    state = _bond_state(json.dumps({
+        "decision": "APPROVED", "reason": "sound", "confidence": 0.9,
+        "approved_mcp_tools": [],
+    }))
+
+    approved, _ = _coordinator()._check_bond_gate(state)
+    assert approved is True
+
+    written = tmp_path / state.mission_id / "bond_decisions" / "bond_approve_plan.json"
+    assert written.exists()
+    assert json.loads(written.read_text(encoding="utf-8"))["decision"] == "APPROVED"
+
+
+def test_the_persisted_verdict_is_what_a_resume_reads(monkeypatch, tmp_path):
+    """The round trip that matters: gate once with a structured verdict, then
+    gate again with no task output at all, as a resumed mission does."""
+    monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path))
+    coord = _coordinator()
+    state = _bond_state(json.dumps({
+        "decision": "APPROVED", "reason": "sound", "confidence": 0.9,
+        "approved_mcp_tools": [],
+    }))
+    coord._check_bond_gate(state)
+
+    resumed = _bond_state(None)          # task.output is not persisted
+    resumed.mission_id = state.mission_id
+    assert Coordinator._structured_bond_decision(resumed) is None
+    approved, detail = coord._check_bond_gate(resumed)
+    assert approved is True, detail
+    assert "bond_approve_plan.json" in detail
+
+
+def test_a_decision_bond_wrote_itself_is_never_overwritten(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path))
+    state = _bond_state(json.dumps({
+        "decision": "APPROVED", "reason": "from the response", "confidence": 0.9,
+        "approved_mcp_tools": [],
+    }))
+    existing = tmp_path / state.mission_id / "bond_decisions" / "bond_approve_plan.json"
+    existing.parent.mkdir(parents=True)
+    existing.write_text('{"decision": "APPROVED", "reason": "written by BOND"}', encoding="utf-8")
+
+    _coordinator()._check_bond_gate(state)
+    assert "written by BOND" in existing.read_text(encoding="utf-8")
+
+
+def test_a_rejection_is_persisted_too_so_resume_still_blocks(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path))
+    coord = _coordinator()
+    state = _bond_state(json.dumps({
+        "decision": "REJECTED", "reason": "the PRD is missing", "confidence": 0.9,
+        "approved_mcp_tools": [],
+    }))
+    assert coord._check_bond_gate(state)[0] is False
+
+    resumed = _bond_state(None)
+    resumed.mission_id = state.mission_id
+    approved, detail = coord._check_bond_gate(resumed)
+    assert approved is False
+    assert "REJECTED" in detail

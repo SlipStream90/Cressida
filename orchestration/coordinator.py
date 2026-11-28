@@ -366,6 +366,48 @@ class Coordinator:
             return None
         return decision
 
+    @staticmethod
+    def _persist_structured_decision(state: MissionState, decision: BondDecision) -> None:
+        """Write a structured verdict out as ``bond_decisions/<task>.json``.
+
+        Needed because requesting a schema stops BOND writing the decision
+        file the prompt asks for: with ``--output-schema`` its whole closing
+        message becomes the JSON object, so the only artifact left is the
+        ``.md`` ``_write_output`` persists that message to (observed live on
+        codex: ``bond_decisions/`` held ``bond_approve_plan.md`` and no
+        ``.json``).
+
+        That matters on resume. ``task.output`` is not persisted — see
+        ``_persist_state``, which saves status/agent/name/error and nothing
+        else — so a resumed mission has no structured verdict to read and
+        ``_check_bond_gate`` must fall back to the artifact. Without this the
+        fallback's JSON tier would be empty for exactly the providers that
+        validated their verdict best, leaving a resumed mission's approval
+        resting on markdown-regexing a file that merely happens to contain
+        JSON. Writing it here keeps both channels telling the same story.
+
+        Never overwrites: a decision BOND wrote itself is the record, and this
+        is only filling a gap. Never raises — a failure here must not turn an
+        approval into a block.
+        """
+        task = state.tasks.get("bond_approve_plan")
+        target = (
+            mission_dir(state.mission_id) / "bond_decisions"
+            / f"{(task.id if task else 'bond_approve_plan')}.json"
+        )
+        if target.exists():
+            return
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                json.dumps(decision.model_dump(), indent=2), encoding="utf-8"
+            )
+        except OSError as e:
+            _logger.warning(
+                "mission %s: could not persist the structured BOND decision to %s: %s",
+                state.mission_id, target, e,
+            )
+
     def _check_bond_gate(self, state: MissionState) -> tuple[bool, str]:
         """Whether BOND actually approved the plan — the real enforcement this
         gate was missing.
@@ -424,6 +466,7 @@ class Coordinator:
         # decisions written before schemas existed.
         structured = self._structured_bond_decision(state)
         if structured is not None:
+            self._persist_structured_decision(state, structured)
             return self._apply_bond_decision(
                 state,
                 decision=structured.decision,
