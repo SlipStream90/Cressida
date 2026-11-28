@@ -4,7 +4,12 @@ import json
 
 import pytest
 
-from cressida.cli.commands import _build_mission_state, _structured_review_verdict
+from cressida.cli.commands import (
+    _build_mission_state,
+    _parse_review_verdict,
+    _persist_structured_report,
+    _structured_review_verdict,
+)
 from cressida.core.providers.base import structured_retry_note
 from cressida.core.types import AgentRole, MissionState, MissionStatus, Task, TaskStatus
 from cressida.orchestration.coordinator import Coordinator
@@ -386,3 +391,117 @@ def test_a_rejection_is_persisted_too_so_resume_still_blocks(monkeypatch, tmp_pa
     approved, detail = coord._check_bond_gate(resumed)
     assert approved is False
     assert "REJECTED" in detail
+
+
+# ── A structured review verdict survives into review_report.md ───────────────
+#
+# The live codex run that prompted these: with a schema on the review task,
+# REVIEW never writes its report, _write_output persists the JSON object to
+# review_report.md, and _parse_review_verdict reads UNKNOWN from it. UNKNOWN is
+# terminal in the loop, so a resume turns a real NEEDS_FIXES into a mission
+# FAILED for "no parseable verdict".
+
+
+def test_a_structured_review_verdict_is_written_out_as_markdown(tmp_path):
+    report = tmp_path / "review_report.md"
+    _persist_structured_report(report, "NEEDS_FIXES", "- [HIGH] (a.py) no error handling")
+    assert _parse_review_verdict(report) == ("NEEDS_FIXES", "- [HIGH] (a.py) no error handling")
+
+
+def test_the_persisted_report_is_what_a_resume_reads(tmp_path):
+    # Exactly the live failure: the only artifact is the JSON object itself.
+    report = tmp_path / "review_report.md"
+    payload = {
+        "verdict": "NEEDS_FIXES",
+        "findings": [{"severity": "HIGH", "file": "w.py", "issue": "no missing-file handling", "fix": "sys.exit"}],
+    }
+    report.write_text(json.dumps(payload), encoding="utf-8")
+    assert _parse_review_verdict(report)[0] == "UNKNOWN"
+
+    verdict, outstanding = _structured_review_verdict(_review_state(json.dumps(payload)))
+    _persist_structured_report(report, verdict, outstanding)
+
+    # task.output is gone on a resume; the artifact alone must still say fix it.
+    verdict, outstanding = _parse_review_verdict(report)
+    assert verdict == "NEEDS_FIXES"
+    assert "no missing-file handling" in outstanding
+
+
+def test_a_report_review_wrote_itself_is_never_overwritten(tmp_path):
+    report = tmp_path / "review_report.md"
+    own = "# Review\n\nLong prose.\n\nRECOMMENDATION: APPROVED\n"
+    report.write_text(own, encoding="utf-8")
+    _persist_structured_report(report, "NEEDS_FIXES", "- [LOW] nit")
+    assert report.read_text(encoding="utf-8") == own
+
+
+def test_an_approval_is_persisted_too_so_resume_does_not_block(tmp_path):
+    report = tmp_path / "review_report.md"
+    _persist_structured_report(report, "APPROVED", "")
+    assert _parse_review_verdict(report) == ("APPROVED", "")
+
+
+# ── The artifact tier still has to read a real report ────────────────────────
+#
+# Two of the four CLI providers (kilo, opencode) cannot request a schema, so
+# the markdown parser is their only channel. This is the shape kilo actually
+# produced on a live review: the verdict under a heading, on its own line.
+
+
+KILO_REPORT = """# Review Report - wordcount.py
+
+**Verdict:** NEEDS_FIXES
+
+## Blocking Findings
+
+- `wordcount.py:5` - missing file raises an uncaught FileNotFoundError.
+
+## Recommendation
+
+NEEDS_FIXES
+
+## Outstanding Items
+
+- Add missing-file handling using sys.exit(...) per BUILD_SPEC.md.
+- Refactor open(path) to use a with statement.
+"""
+
+
+def test_a_verdict_under_its_heading_is_read(tmp_path):
+    report = tmp_path / "review_report.md"
+    report.write_text(KILO_REPORT, encoding="utf-8")
+    verdict, outstanding = _parse_review_verdict(report)
+    assert verdict == "NEEDS_FIXES"
+    assert "missing-file handling" in outstanding
+    assert "with statement" in outstanding
+
+
+def test_the_single_line_contract_form_still_works(tmp_path):
+    report = tmp_path / "review_report.md"
+    report.write_text("# R\n\nRECOMMENDATION: APPROVED\n", encoding="utf-8")
+    assert _parse_review_verdict(report) == ("APPROVED", "")
+
+
+def test_needs_fixes_anywhere_beats_an_approved_elsewhere(tmp_path):
+    # Fail closed: a report that says both is malformed, and an extra fix round
+    # is cheaper than approving a blocker.
+    report = tmp_path / "review_report.md"
+    report.write_text(
+        "**Verdict:** NEEDS_FIXES\n\n## Recommendation\n\nAPPROVED\n"
+        "\n## Outstanding Items\n\n- fix the thing\n",
+        encoding="utf-8")
+    assert _parse_review_verdict(report) == ("NEEDS_FIXES", "- fix the thing")
+
+
+def test_a_report_with_no_verdict_at_all_is_still_unknown(tmp_path):
+    report = tmp_path / "review_report.md"
+    report.write_text("# Review\n\nLooks fine to me.\n", encoding="utf-8")
+    assert _parse_review_verdict(report) == ("UNKNOWN", "")
+
+
+def test_the_free_text_tier_reads_an_underscored_verdict(tmp_path):
+    report = tmp_path / "review_report.md"
+    # Mid-sentence, so the label tier above (which anchors to a line start)
+    # cannot see it — this is the tier that used to read the word as "NEEDS".
+    report.write_text("Summary\n\nOur overall recommendation NEEDS_FIXES\n", encoding="utf-8")
+    assert _parse_review_verdict(report)[0] == "NEEDS_FIXES"

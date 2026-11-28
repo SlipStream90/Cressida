@@ -579,6 +579,37 @@ def _structured_review_verdict(state: MissionState) -> tuple[str, str] | None:
     return verdict.verdict, verdict.outstanding_text()
 
 
+def _persist_structured_report(report_path: Path, verdict: str, outstanding: str) -> None:
+    """Write a structured REVIEW verdict out as a ``review_report.md`` the
+    artifact parser can read.
+
+    Same gap as ``Coordinator._persist_structured_decision``, and it bites
+    harder here. Requesting a schema turns REVIEW's whole closing message into
+    the JSON object, so the report it was told to write never gets written and
+    ``_write_output`` persists the JSON to review_report.md instead (observed
+    live on codex). ``_parse_review_verdict`` then reads UNKNOWN from it, and
+    UNKNOWN is terminal: the loop marks the mission FAILED with "no parseable
+    verdict" rather than running the fix round the verdict actually asked for.
+    Since ``task.output`` is not persisted, that is exactly what a resumed
+    mission sees — a real NEEDS_FIXES silently downgraded to a formatting
+    failure. The fix brief also points the next round at this file, so a human
+    opening it should find the review, not a JSON blob.
+
+    Only fills a gap: a report that already parses is REVIEW's own record and
+    is left alone. Never raises — losing the copy must not fail the loop.
+    """
+    if _parse_review_verdict(report_path)[0] != "UNKNOWN":
+        return
+    body = f"# Code review\n\nRECOMMENDATION: {verdict}\n"
+    if outstanding.strip():
+        body += f"\n## Outstanding Items\n\n{outstanding.strip()}\n"
+    try:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(body, encoding="utf-8")
+    except OSError as e:
+        print(f"[commands] could not persist the structured review verdict to {report_path}: {e}")
+
+
 def _parse_review_verdict(report_path: Path) -> tuple[str, str]:
     """Parse a review_report.md written under the ``_review_task_description``
     contract into ``(verdict, outstanding_items_text)``.
@@ -594,23 +625,42 @@ def _parse_review_verdict(report_path: Path) -> tuple[str, str]:
         return "UNKNOWN", ""
     text = report_path.read_text(encoding="utf-8")
 
-    m = re.search(
-        r"^\s*RECOMMENDATION\s*:\s*(APPROVED|NEEDS[_ -]?FIXES)\b",
-        text, re.IGNORECASE | re.MULTILINE,
-    )
-    if m:
-        verdict = "NEEDS_FIXES" if "NEED" in m.group(1).upper() else "APPROVED"
+    # The label, then the verdict word, with only colons, markdown emphasis and
+    # whitespace (newlines included) allowed in between. Observed live on kilo:
+    # a well-formed report whose verdict sat under a "## Recommendation"
+    # heading on the next line, plus a "**Verdict:** NEEDS_FIXES" summary at
+    # the top. The old ^RECOMMENDATION:<verdict> single-line form matched
+    # neither, so a correct NEEDS_FIXES read as UNKNOWN — and UNKNOWN is
+    # terminal: _run_review_loop fails the mission rather than running the fix
+    # round the review asked for.
+    #
+    # A match saying NEEDS_FIXES beats an APPROVED elsewhere in the same
+    # report. Two labels disagreeing means a malformed report either way, and
+    # the cost of guessing wrong this way is one extra (budgeted) fix round
+    # instead of a blocking defect approved on a parser's say-so.
+    found = {
+        "NEEDS_FIXES" if "NEED" in w.upper() else "APPROVED"
+        for w in re.findall(
+            r"(?:^|\n)[#>*\s]*(?:RECOMMENDATION|VERDICT)\b[:*\s]*(APPROVED|NEEDS[_ -]?FIXES)\b",
+            text, re.IGNORECASE,
+        )
+    }
+    if found:
+        verdict = "NEEDS_FIXES" if "NEEDS_FIXES" in found else "APPROVED"
     else:
         # Fallback for reports written before this contract existed, or by a
         # REVIEW run that ignored it — free-text "Recommendation: <word>"
         # phrasing observed in the wild (e.g. "**Recommendation: Conditional**").
-        m2 = re.search(r"recommendation\s*:?\**\s*([A-Za-z][A-Za-z \-]{0,30})", text, re.IGNORECASE)
+        # "_" belongs in the word class: without it this tier read
+        # "NEEDS_FIXES" as the bare word "NEEDS", which then matched none of
+        # the keywords below.
+        m2 = re.search(r"recommendation\s*:?\**\s*([A-Za-z][A-Za-z _\-]{0,30})", text, re.IGNORECASE)
         if not m2:
             return "UNKNOWN", ""
         word = m2.group(1).strip().lower()
         if "approve" in word and "not" not in word:
             verdict = "APPROVED"
-        elif any(k in word for k in ("condition", "reject", "block", "fail")):
+        elif any(k in word for k in ("need", "condition", "reject", "block", "fail")):
             verdict = "NEEDS_FIXES"
         else:
             return "UNKNOWN", ""
@@ -780,6 +830,7 @@ async def _run_review_loop(
         structured = _structured_review_verdict(current_state)
         if structured is not None:
             verdict, outstanding = structured
+            _persist_structured_report(report_path, verdict, outstanding)
         else:
             verdict, outstanding = _parse_review_verdict(report_path)
 
