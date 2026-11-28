@@ -24,9 +24,50 @@ from cressida.core.interfaces import Agent
 from cressida.core import AgentRole, MissionState, Task
 from cressida.core.paths import mission_dir, project_dir, resolve_mission_artifact_path, resolve_under_home
 from cressida.orchestration.context_builder import ContextBuilder
+from cressida.orchestration.verdicts import extract_json_object, required_keys
 
 
 _MAX_TOOL_ROUNDS = 40
+
+
+def structured_retry_note(task: Task, text: str) -> str | None:
+    """A correction to append to the prompt, or None if no retry is needed.
+
+    Only for providers that can request a response schema (claude's
+    ``--json-schema``, codex's ``--output-schema``): even with the schema
+    attached, a response can still come back as prose, so the one cheap thing
+    worth doing before handing it to the gate is asking again with the problem
+    named.
+
+    Deliberately checks only "is there a JSON object, and does it carry the
+    schema's required keys" rather than validating the whole schema. The
+    authoritative validation is pydantic, at the gate (see
+    ``orchestration/verdicts.parse_verdict``), which is where failing closed
+    belongs; this is just the signal for whether a second attempt is worth a
+    provider round-trip. It also means a provider needs no idea which model a
+    schema belongs to.
+    """
+    schema = task.metadata.get("output_schema")
+    if not schema:
+        return None
+    payload = extract_json_object(text)
+    if payload is None:
+        missing = required_keys(schema)
+    else:
+        missing = [k for k in required_keys(schema) if k not in payload]
+    if not missing:
+        return None
+    return (
+        "\n\n---\n\nYOUR PREVIOUS RESPONSE WAS REJECTED. It must be a single JSON "
+        "object and nothing else"
+        + (
+            f", and it was missing the required key(s): {', '.join(missing)}"
+            if payload is not None
+            else ", and no JSON object could be found in it"
+        )
+        + f". Required schema:\n{json.dumps(schema, indent=2)}\n\n"
+        "Reply with the corrected JSON object only — no prose, no markdown fence."
+    )
 
 
 # One in-flight invocation per CLI, process-wide.

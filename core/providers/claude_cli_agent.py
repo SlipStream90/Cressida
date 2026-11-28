@@ -68,7 +68,7 @@ from cressida.core import AgentRole, MissionState, Task
 from cressida.core.model_tiers import ROLE_MODEL, DEFAULT_MODEL
 from cressida.core.paths import _check_project_dir_is_safe, cressida_home, mission_dir, project_dir
 from cressida.core.events import EventBus
-from cressida.core.providers.base import ProviderAgentBase
+from cressida.core.providers.base import ProviderAgentBase, structured_retry_note
 
 # How long (seconds) to wait on a single CLI completion before giving up.
 _DEFAULT_TIMEOUT = float(os.environ.get("CRESSIDA_CLAUDE_CLI_TIMEOUT", "3600"))
@@ -520,10 +520,29 @@ class ClaudeCLIAgent(ProviderAgentBase):
         for name, keyword in rejected:
             print(f"[claude-cli] dynamic tool grant '{name}' blocked by keyword backstop ('{keyword}')")
 
+        # Gating tasks (BOND, REVIEW) carry a response schema — see
+        # orchestration/verdicts.py. The CLI validates against it, and one
+        # retry covers the case where a response still comes back as prose.
+        output_schema = task.metadata.get("output_schema")
+
         text = await self._invoke(
             system_prompt, user_prompt, target, model, extra_tools,
             mission_id=state.mission_id, task_id=task.id, event_bus=event_bus,
+            output_schema=output_schema,
         )
+
+        note = structured_retry_note(task, text)
+        if note:
+            _logger.warning(
+                "role=%s task=%s returned a response that does not satisfy its output "
+                "schema; retrying once with the problem named",
+                self.role.value, task.id,
+            )
+            text = await self._invoke(
+                system_prompt, user_prompt + note, target, model, extra_tools,
+                mission_id=state.mission_id, task_id=task.id, event_bus=event_bus,
+                output_schema=output_schema,
+            )
 
         self._write_output(state.mission_id, task, text)
         return text
@@ -535,6 +554,7 @@ class ClaudeCLIAgent(ProviderAgentBase):
         model: str | None = None, extra_tools: list[str] | None = None,
         mission_id: str | None = None, task_id: str | None = None,
         event_bus: EventBus | None = None,
+        output_schema: dict | None = None,
     ) -> str:
         # Run the blocking subprocess in a thread so we don't stall the event
         # loop and stay portable across asyncio subprocess quirks on Windows.
@@ -544,7 +564,7 @@ class ClaudeCLIAgent(ProviderAgentBase):
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(
             None, self._invoke_blocking, system_prompt, user_prompt, target, model, extra_tools,
-            mission_id, task_id, event_bus, loop,
+            mission_id, task_id, event_bus, loop, output_schema,
         )
 
     def _invoke_blocking(
@@ -552,6 +572,7 @@ class ClaudeCLIAgent(ProviderAgentBase):
         model: str | None = None, extra_tools: list[str] | None = None,
         mission_id: str | None = None, task_id: str | None = None,
         event_bus: EventBus | None = None, loop: "asyncio.AbstractEventLoop | None" = None,
+        output_schema: dict | None = None,
     ) -> str:
         # The agent spec can be large; pass it as a file to avoid arg limits.
         spec_file = tempfile.NamedTemporaryFile(
@@ -574,7 +595,18 @@ class ClaudeCLIAgent(ProviderAgentBase):
             # is identical to the single-blob `--output-format json` response).
             # This lets us surface TOOL_USE_STARTED/COMPLETED live instead of
             # only finding out what happened after the whole call returns.
-            cmd = self._build_cmd(spec_file.name, target, home, model, extra_tools, "stream-json")
+            #
+            # A schema request stays on this path. `--json-schema` is
+            # print-only and both paths use `-p`; the combination with
+            # `stream-json --verbose` was checked against the installed CLI
+            # (2.1.332) and is accepted. `structured_output` is a field of the
+            # result object, which the terminal `type: "result"` line carries
+            # in the same shape as the single-blob response — so
+            # _extract_result_text finds it either way, and schema-carrying
+            # tasks keep their intra-task TOOL_USE events.
+            cmd = self._build_cmd(
+                spec_file.name, target, home, model, extra_tools, "stream-json", output_schema,
+            )
 
             _logger.info(
                 "invoking Claude CLI (stream-json): role=%s model=%s cwd=%s timeout=%ss cmd=%s",
@@ -597,7 +629,9 @@ class ClaudeCLIAgent(ProviderAgentBase):
                     "falling back to non-streaming --output-format json",
                     self.role.value, exc,
                 )
-                cmd_json = self._build_cmd(spec_file.name, target, home, model, extra_tools, "json")
+                cmd_json = self._build_cmd(
+                    spec_file.name, target, home, model, extra_tools, "json", output_schema,
+                )
                 return self._invoke_json_blocking(cmd_json, user_prompt, target, mission_id, task_id)
         finally:
             try:
@@ -608,6 +642,7 @@ class ClaudeCLIAgent(ProviderAgentBase):
     def _build_cmd(
         self, spec_file_name: str, target: Path, home: Path,
         model: str | None, extra_tools: list[str] | None, output_format: str,
+        output_schema: dict | None = None,
     ) -> list[str]:
         cmd = [
             self._cli,
@@ -633,6 +668,10 @@ class ClaudeCLIAgent(ProviderAgentBase):
         if output_format == "stream-json":
             # Required by the CLI for stream-json in print (-p) mode.
             cmd.append("--verbose")
+        if output_schema:
+            # Must sit before --allowedTools for the same reason every other
+            # flag does: that one is variadic and swallows what follows.
+            cmd.extend(["--json-schema", json.dumps(output_schema)])
         if target != home:
             cmd.extend(["--add-dir", str(target)])
         # --allowedTools is variadic (consumes args until the next `--flag`),
@@ -1045,6 +1084,14 @@ class ClaudeCLIAgent(ProviderAgentBase):
             raise RuntimeError(
                 f"Claude CLI reported an error: {data.get('result') or data}"
             )
+        # A `--json-schema` invocation carries the validated object in
+        # `structured_output`; without this it would be dropped and the gate
+        # would be left re-parsing `result`'s prose, which is the whole
+        # problem structured output exists to remove. Absent on every call
+        # that passed no schema, so the non-schema paths are untouched.
+        structured = data.get("structured_output")
+        if structured is not None:
+            return json.dumps(structured)
         result = data.get("result")
         if isinstance(result, str):
             return result

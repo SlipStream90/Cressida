@@ -20,6 +20,13 @@ from cressida.evaluation.feedback_collector import FeedbackCollector
 from cressida.evaluation.reward_store import RewardStore
 from cressida.memory.system import MemorySystem
 from cressida.orchestration.coordinator import Coordinator
+from cressida.orchestration.verdicts import (
+    BOND_DECISION_SCHEMA,
+    REVIEW_VERDICT_SCHEMA,
+    ReviewVerdict,
+    extract_json_object,
+    parse_verdict,
+)
 from cressida.state.shared_state import SharedState
 
 
@@ -293,6 +300,12 @@ def _build_mission_state(
             "reads": bond_reads,
             "writes": [f"missions/{mission_id}/bond_decisions/"],
             "trivial": trivial,
+            # Schema-capable providers return the verdict validated against
+            # this instead of leaving the gate to regex an artifact — see
+            # orchestration/verdicts.py. The decision file is still written
+            # (it is a declared output, and what a human reads); this is the
+            # channel the gate prefers when it exists.
+            "output_schema": BOND_DECISION_SCHEMA,
         },
     ))
     # TANNER's job is turning Q's build sheet into an ordered task list, so it
@@ -387,6 +400,7 @@ def _build_mission_state(
             ],
             "writes": [f"missions/{mission_id}/review_report.md"],
             "project_dir": str(target),
+            "output_schema": REVIEW_VERDICT_SCHEMA,
         },
     ))
     if not trivial:
@@ -539,6 +553,32 @@ def _rehydrate_from_execution_state(state: MissionState, mission_id: str) -> boo
     return resumed > 0
 
 
+def _structured_review_verdict(state: MissionState) -> tuple[str, str] | None:
+    """REVIEW's verdict as returned by a schema-capable provider, or None.
+
+    Same two-channel arrangement as the BOND gate (see
+    ``Coordinator._structured_bond_decision``): the schema-validated response
+    is authoritative where it exists, and ``_parse_review_verdict`` below
+    stays the fallback for providers that cannot request a schema.
+
+    Returns ``(verdict, outstanding_text)`` to match
+    ``_parse_review_verdict``'s shape, so the loop that consumes it does not
+    care which channel answered.
+    """
+    task = state.tasks.get("review")
+    if task is None or not isinstance(task.output, str):
+        return None
+    verdict, error = parse_verdict(task.output, ReviewVerdict)
+    if verdict is None:
+        if extract_json_object(task.output) is not None:
+            print(
+                f"[commands] REVIEW returned a JSON object that failed validation "
+                f"({error}); falling back to review_report.md"
+            )
+        return None
+    return verdict.verdict, verdict.outstanding_text()
+
+
 def _parse_review_verdict(report_path: Path) -> tuple[str, str]:
     """Parse a review_report.md written under the ``_review_task_description``
     contract into ``(verdict, outstanding_items_text)``.
@@ -666,6 +706,7 @@ def _build_review_fix_state(
                 f"missions/{root_mission_id}/ARCHITECTURE.md",
             ],
             "writes": [f"missions/{mission_id}/review_report.md"],
+            "output_schema": REVIEW_VERDICT_SCHEMA,
         },
     ))
     return state
@@ -736,7 +777,11 @@ async def _run_review_loop(
             return current_state
 
         report_path = mission_dir(current_mission_id) / "review_report.md"
-        verdict, outstanding = _parse_review_verdict(report_path)
+        structured = _structured_review_verdict(current_state)
+        if structured is not None:
+            verdict, outstanding = structured
+        else:
+            verdict, outstanding = _parse_review_verdict(report_path)
 
         if verdict == "UNKNOWN":
             current_state.status = MissionStatus.FAILED

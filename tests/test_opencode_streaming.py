@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import pytest
 
+from cressida.core.types import AgentRole
 from cressida.core.providers.kilocode_agent import KiloCodeAgent
 from cressida.core.providers.opencode_agent import OpenCodeAgent, parse_jsonl_stream
 
@@ -116,3 +117,46 @@ def test_both_providers_share_one_parser():
     stdout = '{"type":"text","part":{"text":"same"}}'
     assert OpenCodeAgent._parse_output(stdout) == KiloCodeAgent._parse_output(stdout)
     assert parse_jsonl_stream(stdout, "X") == ("same", [])
+
+
+# ── The invocation command itself ───────────────────────────────────────────
+
+
+class _FakePopen:
+    """Captures the argv the provider built instead of running anything."""
+
+    captured: dict = {}
+
+    def __init__(self, cmd, **kwargs):
+        _FakePopen.captured = {"cmd": cmd, "cwd": kwargs.get("cwd")}
+        self.returncode = 0
+        self.stdout = self.stderr = self.stdin = None
+
+    def communicate(self, input=None, timeout=None):
+        return '{"type":"text","part":{"text":"done"}}', ""
+
+
+def _captured_cmd(monkeypatch, tmp_path):
+    from cressida.core.providers import opencode_agent as mod
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _FakePopen)
+    agent = OpenCodeAgent(role=AgentRole.BOND, cli_path="opencode")
+    text, _events = agent._invoke_blocking("prompt", tmp_path)
+    assert text == "done"
+    return _FakePopen.captured
+
+
+def test_the_target_directory_is_passed_as_cwd_not_a_flag(monkeypatch, tmp_path):
+    """opencode v2.1.4 removed `--dir` from `run`; passing it prints usage and
+    exits 1, which failed every opencode task before its prompt was read. The
+    project is selected by the process working directory instead."""
+    captured = _captured_cmd(monkeypatch, tmp_path)
+    assert "--dir" not in captured["cmd"]
+    assert captured["cwd"] == str(tmp_path.resolve())
+
+
+def test_the_run_command_keeps_the_flags_a_headless_mission_needs(monkeypatch, tmp_path):
+    cmd = _captured_cmd(monkeypatch, tmp_path)["cmd"]
+    assert cmd[1] == "run"
+    assert "--auto" in cmd                       # nobody to approve a tool prompt
+    assert cmd[cmd.index("--format") + 1] == "json"

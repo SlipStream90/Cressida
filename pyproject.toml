@@ -28,6 +28,12 @@ openai = ["openai"]
 gemini = ["google-genai"]
 groq = ["groq"]
 all = ["anthropic", "openai", "google-genai", "groq"]
+# `pip install -e ".[dev]"` to run the suite. Both were previously undeclared
+# and happened to be present in the author's environment; on an interpreter
+# without pytest-asyncio the async tests do not fail, they are collected and
+# never awaited, so the five mission-DAG integration tests and the three
+# gemini streaming tests reported as "passing" while testing nothing.
+dev = ["pytest", "pytest-asyncio"]
 
 [project.scripts]
 cressida = "cressida.cli:main"
@@ -53,3 +59,11 @@ packages = [
     "cressida.orchestration",
     "cressida.state",
 ]
+
+# Without asyncio_mode the async tests need `@pytest.mark.asyncio` AND
+# pytest-asyncio installed to run at all; with the plugin missing the mark is
+# silently unknown and the coroutine is never awaited, so the test passes
+# without executing. Setting it here means a bare `pytest` runs them.
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

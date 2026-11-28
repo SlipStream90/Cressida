@@ -94,6 +94,12 @@ class _FakeState:
     def __init__(self, mission_id: str):
         self.mission_id = mission_id
         self.metadata: dict = {}
+        # No BOND task, so no structured verdict is available and the gate
+        # takes the artifact-parsing path these tests exercise — which is
+        # exactly the arrangement under a provider that cannot request a
+        # response schema. See tests/test_structured_verdicts.py for the
+        # structured channel.
+        self.tasks: dict = {}
 
 
 @pytest.fixture

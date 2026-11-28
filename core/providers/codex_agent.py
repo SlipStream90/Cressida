@@ -24,6 +24,7 @@ full-disk access, no per-tool allowlist (Codex has no tool-allowlist
 mechanism, unlike Claude Code's --allowedTools).
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ from typing import Any
 from cressida.core import AgentRole, MissionState, Task
 from cressida.core.paths import cressida_home, project_dir
 from cressida.core.events import EventBus
-from cressida.core.providers.base import ProviderAgentBase
+from cressida.core.providers.base import ProviderAgentBase, structured_retry_note
 from cressida.core.providers.claude_cli_agent import (
     _as_text,
     _terminate_process_tree,
@@ -120,9 +121,26 @@ class CodexAgent(ProviderAgentBase):
         user_prompt = self._build_user_prompt(state, task)
         full_prompt = f"[Agent Spec: {self.role.value}]\n\n{system_prompt}\n\n---\n\n[Task]\n\n{user_prompt}"
 
+        # See the matching block in claude_cli_agent.execute: gating tasks
+        # carry a response schema, and one retry covers a response that comes
+        # back as prose anyway.
+        output_schema = task.metadata.get("output_schema")
+
         text = await self._invoke(
             full_prompt, project_dir(state), state.mission_id, task.id,
+            output_schema=output_schema,
         )
+
+        note = structured_retry_note(task, text)
+        if note:
+            print(
+                f"[codex] {self.role.value}/{task.id} returned a response that does not "
+                "satisfy its output schema; retrying once with the problem named"
+            )
+            text = await self._invoke(
+                full_prompt + note, project_dir(state), state.mission_id, task.id,
+                output_schema=output_schema,
+            )
 
         self._write_output(state.mission_id, task, text)
         return text
@@ -132,16 +150,18 @@ class CodexAgent(ProviderAgentBase):
     async def _invoke(
         self, prompt: str, target: Path | None = None,
         mission_id: str = "", task_id: str = "",
+        output_schema: dict | None = None,
     ) -> str:
         import asyncio
 
         return await asyncio.get_event_loop().run_in_executor(
-            None, self._invoke_blocking, prompt, target, mission_id, task_id
+            None, self._invoke_blocking, prompt, target, mission_id, task_id, output_schema
         )
 
     def _invoke_blocking(
         self, prompt: str, target: Path | None = None,
         mission_id: str = "", task_id: str = "",
+        output_schema: dict | None = None,
     ) -> str:
         work_dir = str((target or project_dir()).resolve())
         home = str(cressida_home())
@@ -150,6 +170,15 @@ class CodexAgent(ProviderAgentBase):
             mode="w", suffix=".txt", delete=False, encoding="utf-8"
         ) as f:
             out_path = f.name
+
+        # `--output-schema` takes a path, not inline JSON.
+        schema_path: str | None = None
+        if output_schema:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".json", delete=False, encoding="utf-8"
+            ) as sf:
+                sf.write(json.dumps(output_schema))
+                schema_path = sf.name
 
         cmd = [
             self._cli, "exec",
@@ -175,6 +204,8 @@ class CodexAgent(ProviderAgentBase):
             cmd.extend(["--add-dir", str(codex_home)])
         if self._model:
             cmd.extend(["-m", self._model])
+        if schema_path:
+            cmd.extend(["--output-schema", schema_path])
         cmd.append("-")  # force stdin read for the prompt
 
         # subprocess.run(timeout=...) only kills the direct child on Windows,
@@ -233,7 +264,10 @@ class CodexAgent(ProviderAgentBase):
                 f"Partial output: {log_path}"
             ) from exc
         finally:
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
+            for tmp in (out_path, schema_path):
+                if not tmp:
+                    continue
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass

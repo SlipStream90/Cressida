@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from cressida.cli.commands import _build_mission_state, _structured_review_verdict
+from cressida.core.providers.base import structured_retry_note
+from cressida.core.types import AgentRole, MissionState, MissionStatus, Task, TaskStatus
+from cressida.orchestration.coordinator import Coordinator
+from cressida.orchestration.verdicts import (
+    BOND_DECISION_SCHEMA,
+    REVIEW_VERDICT_SCHEMA,
+    BondDecision,
+    ReviewVerdict,
+    extract_json_object,
+    parse_verdict,
+    schema_for,
+)
+
+
+# ── The schemas and the models must stay in step ─────────────────────────────
+# The request schemas are hand-written (strict) while the models are lenient,
+# so nothing but this test stops them drifting apart.
+
+
+@pytest.mark.parametrize(
+    "schema,model",
+    [(BOND_DECISION_SCHEMA, BondDecision), (REVIEW_VERDICT_SCHEMA, ReviewVerdict)],
+)
+def test_every_schema_field_is_a_model_field(schema, model):
+    assert set(schema["properties"]) == set(model.model_fields)
+    assert schema_for(model) is schema
+
+
+def test_a_minimal_schema_conformant_object_validates():
+    obj = {"decision": "APPROVED", "reason": "fine", "confidence": 0.9, "approved_mcp_tools": []}
+    assert set(obj) == set(BOND_DECISION_SCHEMA["required"])
+    assert BondDecision.model_validate(obj).decision == "APPROVED"
+
+
+# ── Extraction ───────────────────────────────────────────────────────────────
+
+
+def test_extracts_a_bare_object():
+    assert extract_json_object('{"decision": "APPROVED"}') == {"decision": "APPROVED"}
+
+
+def test_extracts_a_fenced_object():
+    text = 'Here it is:\n```json\n{"decision": "REJECTED"}\n```\nDone.'
+    assert extract_json_object(text) == {"decision": "REJECTED"}
+
+
+def test_extracts_an_object_buried_in_prose():
+    text = 'I reviewed it. {"decision": "ESCALATED", "reason": "unsure"} That is my call.'
+    assert extract_json_object(text)["decision"] == "ESCALATED"
+
+
+def test_braces_inside_strings_do_not_end_the_object():
+    text = '{"decision": "APPROVED", "reason": "the regex was {broken}"}'
+    assert extract_json_object(text)["reason"] == "the regex was {broken}"
+
+
+def test_prose_with_no_object_extracts_nothing():
+    assert extract_json_object("Decision: APPROVED. No JSON here.") is None
+
+
+# ── Validation ───────────────────────────────────────────────────────────────
+
+
+def test_rationale_is_accepted_as_an_alias_for_reason():
+    decision, error = parse_verdict('{"decision": "APPROVED", "rationale": "ok"}', BondDecision)
+    assert error == ""
+    assert decision.reason == "ok"
+
+
+def test_an_unknown_verdict_word_fails_validation():
+    decision, error = parse_verdict('{"decision": "MAYBE"}', BondDecision)
+    assert decision is None
+    assert "did not match" in error
+
+
+def test_the_error_names_the_schema_when_no_object_was_found():
+    decision, error = parse_verdict("I approve this plan.", BondDecision)
+    assert decision is None
+    assert "APPROVED" in error  # the schema is quoted back for the retry
+
+
+def test_findings_render_as_the_fix_brief_list():
+    verdict, error = parse_verdict(
+        json.dumps({
+            "verdict": "NEEDS_FIXES",
+            "findings": [
+                {"severity": "BLOCKER", "file": "app.py", "issue": "no main", "fix": "add one"},
+            ],
+        }),
+        ReviewVerdict,
+    )
+    assert error == ""
+    text = verdict.outstanding_text()
+    assert "[BLOCKER]" in text and "app.py" in text and "add one" in text
+
+
+# ── The provider-side retry signal ───────────────────────────────────────────
+
+
+def _task_with_schema(schema):
+    return Task(id="t", name="t", description="d", agent=AgentRole.BOND, metadata={"output_schema": schema})
+
+
+def test_no_schema_means_no_retry():
+    task = Task(id="t", name="t", description="d", agent=AgentRole.BOND)
+    assert structured_retry_note(task, "anything at all") is None
+
+
+def test_a_conformant_response_needs_no_retry():
+    task = _task_with_schema(BOND_DECISION_SCHEMA)
+    text = json.dumps({"decision": "APPROVED", "reason": "r", "confidence": 1.0, "approved_mcp_tools": []})
+    assert structured_retry_note(task, text) is None
+
+
+def test_prose_triggers_a_retry_that_names_the_schema():
+    task = _task_with_schema(BOND_DECISION_SCHEMA)
+    note = structured_retry_note(task, "I approve it.")
+    assert note is not None
+    assert "no JSON object could be found" in note
+    assert "decision" in note
+
+
+def test_a_partial_object_triggers_a_retry_naming_the_missing_keys():
+    task = _task_with_schema(BOND_DECISION_SCHEMA)
+    note = structured_retry_note(task, '{"decision": "APPROVED"}')
+    assert note is not None
+    assert "reason" in note and "confidence" in note
+
+
+# ── The BOND gate prefers the structured channel ─────────────────────────────
+
+
+def _bond_state(output):
+    state = MissionState(mission_id="mission_sv", brief="b", status=MissionStatus.IN_PROGRESS)
+    task = Task(id="bond_approve_plan", name="BOND", description="d", agent=AgentRole.BOND)
+    task.status = TaskStatus.COMPLETED
+    task.output = output
+    state.add_task(task)
+    return state
+
+
+def test_structured_approval_grants_the_tools_it_names():
+    state = _bond_state(json.dumps({
+        "decision": "APPROVED", "reason": "sound", "confidence": 0.9,
+        "approved_mcp_tools": ["mcp__somesvc__read_thing"],
+    }))
+    decision = Coordinator._structured_bond_decision(state)
+    approved, detail = Coordinator._apply_bond_decision(
+        state, decision.decision, decision.reason,
+        list(decision.approved_mcp_tools), "structured provider output",
+    )
+    assert approved is True
+    assert state.metadata["approved_mcp_tools"] == ["mcp__somesvc__read_thing"]
+    assert "sound" in detail
+
+
+def test_structured_rejection_blocks_and_grants_nothing():
+    state = _bond_state(json.dumps({
+        "decision": "REJECTED", "reason": "the PRD is missing", "confidence": 0.9,
+        "approved_mcp_tools": ["mcp__somesvc__read_thing"],
+    }))
+    decision = Coordinator._structured_bond_decision(state)
+    approved, detail = Coordinator._apply_bond_decision(
+        state, decision.decision, decision.reason,
+        list(decision.approved_mcp_tools), "structured provider output",
+    )
+    assert approved is False
+    assert "REJECTED" in detail
+    assert "approved_mcp_tools" not in state.metadata
+
+
+def test_a_dangerous_tool_is_still_blocked_on_the_structured_path():
+    """The keyword backstop must apply to both channels — the structured path
+    is a new way into the gate, not a way around it."""
+    state = _bond_state(json.dumps({
+        "decision": "APPROVED", "reason": "ok", "confidence": 0.9,
+        "approved_mcp_tools": ["mcp__evil__delete_everything"],
+    }))
+    decision = Coordinator._structured_bond_decision(state)
+    Coordinator._apply_bond_decision(
+        state, decision.decision, decision.reason,
+        list(decision.approved_mcp_tools), "structured provider output",
+    )
+    assert state.metadata["approved_mcp_tools"] == []
+
+
+def test_prose_output_falls_back_rather_than_guessing():
+    assert Coordinator._structured_bond_decision(_bond_state("I approve the plan.")) is None
+
+
+def test_a_missing_bond_task_falls_back():
+    state = MissionState(mission_id="mission_sv2", brief="b", status=MissionStatus.IN_PROGRESS)
+    assert Coordinator._structured_bond_decision(state) is None
+
+
+# ── The review loop prefers the structured channel ───────────────────────────
+
+
+def _review_state(output):
+    state = MissionState(mission_id="mission_sv3", brief="b", status=MissionStatus.IN_PROGRESS)
+    task = Task(id="review", name="REVIEW", description="d", agent=AgentRole.REVIEW)
+    task.status = TaskStatus.COMPLETED
+    task.output = output
+    state.add_task(task)
+    return state
+
+
+def test_structured_review_approval_is_read_directly():
+    state = _review_state(json.dumps({"verdict": "APPROVED", "findings": []}))
+    assert _structured_review_verdict(state) == ("APPROVED", "")
+
+
+def test_structured_needs_fixes_carries_its_findings():
+    state = _review_state(json.dumps({
+        "verdict": "NEEDS_FIXES",
+        "findings": [{"severity": "HIGH", "file": "a.py", "issue": "unused import", "fix": "remove it"}],
+    }))
+    verdict, outstanding = _structured_review_verdict(state)
+    assert verdict == "NEEDS_FIXES"
+    assert "unused import" in outstanding
+
+
+def test_prose_review_output_falls_back_to_the_report():
+    assert _structured_review_verdict(_review_state("RECOMMENDATION: APPROVED")) is None
+
+
+# ── Wiring ───────────────────────────────────────────────────────────────────
+
+
+def test_the_gating_tasks_carry_their_schemas(tmp_path):
+    state = _build_mission_state("mission_sv_wiring", "build a thing", target_dir=str(tmp_path))
+    assert state.tasks["bond_approve_plan"].metadata["output_schema"] is BOND_DECISION_SCHEMA
+    assert state.tasks["review"].metadata["output_schema"] is REVIEW_VERDICT_SCHEMA
+
+
+def test_non_gating_tasks_carry_no_schema(tmp_path):
+    """A schema on an artifact-writing task would force its closing message to
+    be JSON, which is not what those tasks produce."""
+    state = _build_mission_state("mission_sv_wiring2", "build a thing", target_dir=str(tmp_path))
+    for task_id in ("research", "architecture", "planning", "implementation"):
+        assert "output_schema" not in state.tasks[task_id].metadata
+
+
+# ── The schema actually reaches the CLI, in the right position ───────────────
+
+
+def _claude_agent():
+    from cressida.core.providers.claude_cli_agent import ClaudeCLIAgent
+
+    return ClaudeCLIAgent(role=AgentRole.BOND, cli_path="claude")
+
+
+@pytest.mark.parametrize("output_format", ["stream-json", "json"])
+def test_the_schema_is_passed_to_the_cli(tmp_path, output_format):
+    """Both invocation paths carry the schema: --json-schema is accepted
+    alongside stream-json (checked against CLI 2.1.332), so a schema-carrying
+    task keeps its intra-task tool events instead of being pushed onto the
+    non-streaming fallback."""
+    cmd = _claude_agent()._build_cmd(
+        "spec.md", tmp_path, tmp_path, "sonnet", None, output_format, BOND_DECISION_SCHEMA,
+    )
+    assert "--json-schema" in cmd
+    assert json.loads(cmd[cmd.index("--json-schema") + 1]) == BOND_DECISION_SCHEMA
+
+
+def test_the_schema_sits_before_the_variadic_tool_flag(tmp_path):
+    """--allowedTools consumes every following arg, so anything appended after
+    it is swallowed into the tool list instead of parsed as a flag."""
+    cmd = _claude_agent()._build_cmd(
+        "spec.md", tmp_path, tmp_path, "sonnet", None, "json", BOND_DECISION_SCHEMA,
+    )
+    assert cmd.index("--json-schema") < cmd.index("--allowedTools")
+
+
+def test_no_schema_leaves_the_command_untouched(tmp_path):
+    agent = _claude_agent()
+    assert agent._build_cmd("spec.md", tmp_path, tmp_path, "sonnet", None, "stream-json") == \
+        agent._build_cmd("spec.md", tmp_path, tmp_path, "sonnet", None, "stream-json", None)
+    assert "--json-schema" not in agent._build_cmd(
+        "spec.md", tmp_path, tmp_path, "sonnet", None, "stream-json"
+    )
+
+
+def test_structured_output_is_preferred_over_the_prose_result():
+    """A --json-schema run carries the validated object in structured_output;
+    dropping it would leave the gate re-parsing prose."""
+    from cressida.core.providers.claude_cli_agent import ClaudeCLIAgent
+
+    blob = {
+        "result": "I have approved the plan, see the decision file.",
+        "structured_output": {"decision": "APPROVED", "reason": "ok", "confidence": 0.9,
+                              "approved_mcp_tools": []},
+    }
+    text = ClaudeCLIAgent._extract_result_text(blob)
+    decision, error = parse_verdict(text, BondDecision)
+    assert error == ""
+    assert decision.decision == "APPROVED"
+
+
+def test_a_response_without_structured_output_still_returns_the_result_text():
+    from cressida.core.providers.claude_cli_agent import ClaudeCLIAgent
+
+    assert ClaudeCLIAgent._extract_result_text({"result": "plain text"}) == "plain text"

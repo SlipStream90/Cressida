@@ -18,6 +18,7 @@ from cressida.state.shared_state import SharedState
 from cressida.learning import Curator, PlaybookStore, ReflectionEngine, SkillSynthesizer
 
 from .dependency_graph import CyclicDependencyError, DependencyGraph
+from .verdicts import BondDecision, extract_json_object, parse_verdict
 from .dispatcher import Dispatcher
 from .executor import TaskExecutor
 from .router import TaskRouter
@@ -336,6 +337,35 @@ class Coordinator:
                 break
         return {"decision": decision, "rationale": text[:400], "approved_mcp_tools": approved_mcp_tools}
 
+    @staticmethod
+    def _structured_bond_decision(state: MissionState) -> BondDecision | None:
+        """BOND's verdict as returned by a schema-capable provider, or None.
+
+        This is the authoritative channel when it exists: the provider asked
+        for ``BOND_DECISION_SCHEMA`` and validated against it, so there is no
+        phrasing to misread. ``task.output`` is whatever the provider's
+        ``execute`` returned — a JSON string for a schema-capable provider
+        (see ``_extract_result_text``'s ``structured_output`` branch), the
+        agent's closing prose for everyone else, in which case this returns
+        None and the caller falls back to reading the artifact.
+        """
+        task = state.tasks.get("bond_approve_plan")
+        if task is None or not isinstance(task.output, str):
+            return None
+        decision, error = parse_verdict(task.output, BondDecision)
+        if decision is None:
+            if extract_json_object(task.output) is not None:
+                # There *was* an object and it still failed — worth a line,
+                # since it means the provider's own schema validation and ours
+                # disagree, which is a bug in one of the two.
+                _logger.warning(
+                    "mission %s: BOND returned a JSON object that failed validation "
+                    "(%s); falling back to the decision artifact",
+                    state.mission_id, error,
+                )
+            return None
+        return decision
+
     def _check_bond_gate(self, state: MissionState) -> tuple[bool, str]:
         """Whether BOND actually approved the plan — the real enforcement this
         gate was missing.
@@ -388,6 +418,20 @@ class Coordinator:
                         f"Resolve it (see resolve_escalation) before this mission can proceed."
                     )
 
+        # Structured output first — see _structured_bond_decision. The
+        # artifact parsers below stay as the fallback for providers with no
+        # schema support (opencode, kilocode, gemini, openai) and for
+        # decisions written before schemas existed.
+        structured = self._structured_bond_decision(state)
+        if structured is not None:
+            return self._apply_bond_decision(
+                state,
+                decision=structured.decision,
+                rationale=structured.reason,
+                approved_mcp_tools=list(structured.approved_mcp_tools),
+                source="structured provider output",
+            )
+
         decisions_dir = m_dir / "bond_decisions"
         if not decisions_dir.is_dir():
             return False, (
@@ -428,21 +472,39 @@ class Coordinator:
         except Exception as e:
             return False, f"BOND's decision file ({latest}) could not be parsed: {e}"
 
-        decision = record["decision"]
-        if decision == "APPROVED":
-            safe_tools, rejected_tools = filter_dynamic_tools(list(record["approved_mcp_tools"]))
-            state.metadata["approved_mcp_tools"] = safe_tools
-            if rejected_tools:
-                print(
-                    f"[coordinator] BOND approved tool(s) blocked by keyword backstop: "
-                    f"{[(n, kw) for n, kw in rejected_tools]}"
-                )
-            tools_note = f" Additional tools granted: {safe_tools}." if safe_tools else ""
-            return True, f"BOND approved ({latest.name}): {record['rationale'][:200]}{tools_note}"
-        return False, (
-            f"BOND's latest decision ({latest.name}) is '{decision or '(missing)'}', not APPROVED: "
-            f"{record['rationale'][:400]}"
+        return self._apply_bond_decision(
+            state,
+            decision=record["decision"],
+            rationale=record["rationale"],
+            approved_mcp_tools=list(record["approved_mcp_tools"]),
+            source=latest.name,
         )
+
+    @staticmethod
+    def _apply_bond_decision(
+        state: MissionState,
+        decision: str,
+        rationale: str,
+        approved_mcp_tools: list[str],
+        source: str,
+    ) -> tuple[bool, str]:
+        """Turn a verdict into the gate's ``(approved, detail)``, whichever
+        channel it arrived on — one place, so the structured and artifact
+        paths cannot drift on what APPROVED permits or which tools it grants."""
+        if decision != "APPROVED":
+            return False, (
+                f"BOND's latest decision ({source}) is '{decision or '(missing)'}', "
+                f"not APPROVED: {rationale[:400]}"
+            )
+        safe_tools, rejected_tools = filter_dynamic_tools(approved_mcp_tools)
+        state.metadata["approved_mcp_tools"] = safe_tools
+        if rejected_tools:
+            print(
+                f"[coordinator] BOND approved tool(s) blocked by keyword backstop: "
+                f"{[(n, kw) for n, kw in rejected_tools]}"
+            )
+        tools_note = f" Additional tools granted: {safe_tools}." if safe_tools else ""
+        return True, f"BOND approved ({source}): {rationale[:200]}{tools_note}"
 
     def _commission_mission(self, state: MissionState) -> None:
         """Run M's dispatcher, annotate tasks, and record the plan (best-effort)."""

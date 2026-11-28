@@ -17,7 +17,7 @@ How it works
 For each task we build the same system spec + context prompt every provider gets,
 then invoke:
 
-    opencode run --format json --model <model> --dir <cwd> "<prompt>"
+    opencode run --format json --auto --model <model> "<prompt>"   (cwd = target)
 
 The CLI runs a single-shot completion and returns output which we parse and
 hand to ProviderAgentBase._write_output exactly like the other providers.
@@ -231,7 +231,11 @@ class OpenCodeAgent(ProviderAgentBase):
             # --permission-mode acceptEdits), and Coordinator._snapshot_project_dir
             # takes a git restore point before any agent touches the project.
             "--auto",
-            "--dir", work_dir,
+            # No --dir: opencode v2.1.4 removed it ("Unrecognized flag: --dir
+            # in command opencode run", which prints usage and exits 1, so
+            # every opencode task failed before its prompt was read). It was
+            # always redundant — the Popen call below sets cwd=work_dir, which
+            # is how `opencode run` picks its project now.
         ]
 
         # Only add --model if a specific model is configured
