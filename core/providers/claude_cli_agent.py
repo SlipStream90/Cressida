@@ -523,7 +523,9 @@ class ClaudeCLIAgent(ProviderAgentBase):
         # Gating tasks (BOND, REVIEW) carry a response schema — see
         # orchestration/verdicts.py. The CLI validates against it, and one
         # retry covers the case where a response still comes back as prose.
-        output_schema = task.metadata.get("output_schema")
+        # None if this CLI no longer has the flag, which costs the verdict its
+        # schema rather than failing the task outright.
+        output_schema = self._schema_for_cli(task, "--json-schema")
 
         text = await self._invoke(
             system_prompt, user_prompt, target, model, extra_tools,
@@ -531,7 +533,7 @@ class ClaudeCLIAgent(ProviderAgentBase):
             output_schema=output_schema,
         )
 
-        note = structured_retry_note(task, text)
+        note = structured_retry_note(task, text) if output_schema else None
         if note:
             _logger.warning(
                 "role=%s task=%s returned a response that does not satisfy its output "

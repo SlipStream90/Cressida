@@ -123,15 +123,16 @@ class CodexAgent(ProviderAgentBase):
 
         # See the matching block in claude_cli_agent.execute: gating tasks
         # carry a response schema, and one retry covers a response that comes
-        # back as prose anyway.
-        output_schema = task.metadata.get("output_schema")
+        # back as prose anyway. `--output-schema` lives on `codex exec`, so
+        # that is the help the probe has to read.
+        output_schema = self._schema_for_cli(task, "--output-schema", ("exec", "--help"))
 
         text = await self._invoke(
             full_prompt, project_dir(state), state.mission_id, task.id,
             output_schema=output_schema,
         )
 
-        note = structured_retry_note(task, text)
+        note = structured_retry_note(task, text) if output_schema else None
         if note:
             print(
                 f"[codex] {self.role.value}/{task.id} returned a response that does not "

@@ -15,7 +15,9 @@ All provider agents implement:
 """
 
 import json
+import subprocess
 from abc import abstractmethod
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +97,42 @@ def cli_lock(cli_name: str) -> "asyncio.Lock":
     return lock
 
 
+@lru_cache(maxsize=None)
+def cli_supports_flag(cli: str, flag: str, help_args: tuple[str, ...] = ("--help",)) -> bool:
+    """Whether ``cli`` still accepts ``flag``, by reading its own help once.
+
+    The schema flags (``claude --json-schema``, ``codex exec
+    --output-schema``) are a hard dependency on another project's CLI surface,
+    and an unknown flag is fatal rather than ignored: ``claude`` exits 1 with
+    "error: unknown option" and an empty stdout, ``codex`` exits 2. On
+    claude_cli there is no escape hatch either — empty stdout makes the stream
+    parser raise ``_StreamParseFailure``, and that fallback re-invokes with
+    the same flag. So a rename or removal upstream would fail BOND and REVIEW
+    before either read its prompt, i.e. end every mission FAILED.
+
+    Not hypothetical here: ``opencode run`` dropped ``--dir`` one version bump
+    ago and silently broke every opencode task the same way. These CLIs
+    auto-update.
+
+    Unsupported (or unreadable) means the caller drops the flag and the gate
+    falls back to parsing the artifact, which is the channel kilo and opencode
+    have always used — degraded, not broken. Anything unexpected therefore
+    answers False: a probe that cannot tell must not be the reason a mission
+    dies. Cached for the life of the process; a mission is one process.
+    """
+    try:
+        proc = subprocess.run(
+            [cli, *help_args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[providers] could not ask {cli} whether it supports {flag} ({e}); "
+              f"assuming it does not")
+        return False
+    return flag in (proc.stdout or "") or flag in (proc.stderr or "")
+
+
 def declared_write_targets(mission_id: str, task: Task) -> set[Path]:
     """The files ``_write_output`` will write for ``task``.
 
@@ -136,6 +174,27 @@ class ProviderAgentBase(Agent):
         self._spec: str | None = None
 
     # ── Shared helpers ────────────────────────────────────────────────────────
+
+    def _schema_for_cli(
+        self, task: Task, flag: str, help_args: tuple[str, ...] = ("--help",),
+    ) -> dict | None:
+        """This task's output schema, or None when the CLI can't request one.
+
+        One gate for both schema-capable providers, so a flag that disappears
+        upstream costs a mission its structured verdict instead of its life —
+        see ``cli_supports_flag``. Returning None also suppresses the retry in
+        ``structured_retry_note``'s callers: a schema that was never sent is no
+        reason to pay a second round-trip.
+        """
+        schema = task.metadata.get("output_schema")
+        if not schema:
+            return None
+        cli = getattr(self, "_cli", "")
+        if cli_supports_flag(cli, flag, help_args):
+            return schema
+        print(f"[providers] {cli} does not support {flag}; task {task.id} will be "
+              f"read from its artifact instead of a schema-validated response")
+        return None
 
     def _load_spec(self) -> str:
         if self._spec is None:
