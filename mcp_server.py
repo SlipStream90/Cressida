@@ -602,6 +602,12 @@ def mission_status(mission_id: str) -> str:
         result["error"] = state["error"]
     if state.get("bond_gate_blocked"):
         result["bond_gate_blocked"] = state["bond_gate_blocked"]
+    # Why a repeatedly-failing task escalated, and what it already tried —
+    # without these an ESCALATED mission looks identical to a BOND block.
+    if state.get("failure_block"):
+        result["failure_block"] = state["failure_block"]
+    if state.get("failures"):
+        result["failures"] = state["failures"][-5:]
 
     # Terminal states aren't "stalled", they're just done (or blocked pending
     # a human, which pending_escalations/bond_gate_blocked above already
@@ -756,6 +762,7 @@ def resolve_escalation(mission_id: str, decision: str) -> str:
         f"Resolution written for mission {mission_id}.\n"
         f"Resolved {len(result['escalations_resolved'])} escalation(s): {result['escalations_resolved']}\n"
         f"BOND task reset for re-run: {result['bond_task_reset']}\n"
+        f"Task-failure block cleared: {result['failure_block_cleared']}\n"
         f"Restart the mission with run_mission using the same mission_id "
         f"(it will pick up from the last checkpoint)"
     )

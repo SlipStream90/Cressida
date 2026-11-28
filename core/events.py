@@ -28,6 +28,11 @@ class EventType(StrEnum):
     ERROR_OCCURRED = auto()
     TASK_STALLED = auto()
     MISSION_SPAWNED = auto()
+    # A failed task reached the coordinator's decision table
+    # (orchestration/failures.py) and an action was chosen: retry, escalate or
+    # fail. Carries the FailureRecord, so the event stream shows why a mission
+    # re-ran a batch rather than just that a task failed and work continued.
+    FAILURE_DECIDED = auto()
     # Intra-task observability — a task_started/task_completed pair brackets
     # an entire agent turn that can run for minutes; these fire for each
     # individual tool call *inside* that turn (file read/write, bash command,

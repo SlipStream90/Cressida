@@ -63,8 +63,38 @@ def resolve_mission_escalation(mission_id: str, decision: str, resolved_by: str)
     }, indent=2), encoding="utf-8")
 
     bond_task_reset = _reset_bond_task(m_dir)
+    failure_block_cleared = _clear_failure_block(m_dir)
 
-    return {"escalations_resolved": resolved_names, "bond_task_reset": bond_task_reset}
+    return {
+        "escalations_resolved": resolved_names,
+        "bond_task_reset": bond_task_reset,
+        "failure_block_cleared": failure_block_cleared,
+    }
+
+
+def _clear_failure_block(m_dir: Path) -> bool:
+    """Clear the marker a repeatedly-failing task left (see
+    ``Coordinator._handle_batch_failures``), so a resolved mission does not
+    resume still claiming it needs a human.
+
+    Separate from ``_reset_bond_task`` because that one only writes when it
+    actually resets a BOND task, and a task-failure escalation usually has
+    BOND still PENDING — nothing to reset, so nothing would be cleared. The
+    FAILED tasks themselves are left alone: resume already puts them back to
+    PENDING (cli.commands._rehydrate_from_execution_state), and the attempt
+    history stays on record on purpose.
+    """
+    path = m_dir / "execution_state.json"
+    if not path.exists():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if payload.pop("failure_block", None) is None:
+        return False
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return True
 
 
 def _reset_bond_task(m_dir: Path) -> bool:

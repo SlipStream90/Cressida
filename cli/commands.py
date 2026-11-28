@@ -528,6 +528,16 @@ def _rehydrate_from_execution_state(state: MissionState, mission_id: str) -> boo
         print(f"[commands] resume: could not read {path}, starting fresh: {e}")
         return False
 
+    # Carry the failure history back in before anything runs. The coordinator
+    # counts a task's attempts from this list (see
+    # Coordinator._handle_batch_failures), and FAILED tasks are deliberately
+    # left PENDING below so they re-run — drop the history and every resume
+    # would hand the decision table a fresh attempt 1.
+    failures = payload.get("failures")
+    if isinstance(failures, list) and failures:
+        state.metadata["failures"] = list(failures)
+        print(f"[commands] resume: {len(failures)} earlier task failure(s) on record")
+
     tasks_data = payload.get("tasks") or {}
     if not tasks_data:
         return False
@@ -1083,5 +1093,7 @@ async def resolve_escalation(args: argparse.Namespace) -> int:
     print(f"  Action: {action}")
     print(f"  Escalation records cleared: {result['escalations_resolved'] or '(none pending)'}")
     print(f"  BOND task reset for re-run: {result['bond_task_reset']}")
+    if result["failure_block_cleared"]:
+        print("  cleared the task-failure block; the mission can resume")
     print(f"  Resume with: cressida run --mission-id {mission_id} ...")
     return 0

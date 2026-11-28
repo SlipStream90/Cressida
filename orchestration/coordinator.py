@@ -18,6 +18,7 @@ from cressida.state.shared_state import SharedState
 from cressida.learning import Curator, PlaybookStore, ReflectionEngine, SkillSynthesizer
 
 from .dependency_graph import CyclicDependencyError, DependencyGraph
+from .failures import ESCALATE, RETRY, FailureRecord, decide_batch
 from .verdicts import BondDecision, extract_json_object, parse_verdict
 from .dispatcher import Dispatcher
 from .executor import TaskExecutor
@@ -130,7 +131,20 @@ class Coordinator:
 
             for batch_idx, batch in enumerate(schedule.parallel_batches):
                 batch_tasks = [state.tasks[tid] for tid in batch if tid in state.tasks]
-                await self._execute_batch(batch_tasks, state, batch_idx, schedule)
+                # Re-runs the batch while the decision table says RETRY. The
+                # loop is bounded by the attempt count carried in
+                # state.metadata["failures"], which is persisted, so a resumed
+                # mission continues counting instead of starting over.
+                while True:
+                    await self._execute_batch(batch_tasks, state, batch_idx, schedule)
+                    if not await self._handle_batch_failures(state, batch_tasks, batch_idx):
+                        break
+                if state.status in (MissionStatus.FAILED, MissionStatus.ESCALATED):
+                    # The decision table gave up on this batch; it has already
+                    # persisted the reason and published MISSION_FAILED. A
+                    # precondition failure invalidates every downstream
+                    # handoff, so nothing further in the schedule may run.
+                    return state
 
                 if any(t.agent == AgentRole.BOND for t in batch_tasks):
                     approved, detail = self._check_bond_gate(state)
@@ -145,23 +159,6 @@ class Coordinator:
                             }, source="coordinator")
                         )
                         return state
-
-                failed = [t for t in batch_tasks if t.status == TaskStatus.FAILED]
-                if failed:
-                    # A precondition failure invalidates every downstream
-                    # handoff. Never let the precomputed schedule run agents
-                    # against missing or stale artifacts.
-                    state.status = MissionStatus.FAILED
-                    self._persist_state(state)
-                    await self._event_bus.publish(Event(
-                        type=EventType.MISSION_FAILED,
-                        data={
-                            "mission_id": state.mission_id,
-                            "error": "One or more tasks failed; downstream tasks were blocked",
-                        },
-                        source="coordinator",
-                    ))
-                    return state
 
             await self._finalize_mission(state)
 
@@ -711,6 +708,96 @@ class Coordinator:
 
         self._persist_state(state)
 
+    async def _handle_batch_failures(
+        self, state: MissionState, batch_tasks: list[Task], batch_idx: int,
+    ) -> bool:
+        """Decide what a batch's failures mean. True to run the batch again.
+
+        This is the decision point that replaced "any task failed, therefore
+        the mission failed". Every failure becomes a persisted FailureRecord
+        and the table in orchestration/failures.py picks the action; a terminal
+        action sets the mission status and publishes MISSION_FAILED, exactly as
+        the old inline block did, so a genuinely broken mission still stops in
+        the same place with the same event.
+
+        Attempt counts come from the persisted record list rather than from
+        task state, which is what makes them survive a resume: resume leaves a
+        FAILED task PENDING so it is retried (see
+        cli.commands._rehydrate_from_execution_state), and without a durable
+        count a mission could be resumed into retrying forever.
+        """
+        failed = [t for t in batch_tasks if t.status == TaskStatus.FAILED]
+        if not failed:
+            return False
+
+        history: list[dict] = state.metadata.setdefault("failures", [])
+        records = [
+            FailureRecord.from_task(
+                task,
+                attempt=1 + sum(1 for r in history if r.get("task_id") == task.id),
+            )
+            for task in failed
+        ]
+        action = decide_batch(records)
+        history.extend(r.to_dict() for r in records)
+
+        for record in records:
+            _logger.warning(
+                "batch %d: task %s failed (attempt %d, transient=%s) -> %s: %s",
+                batch_idx, record.task_id, record.attempt, record.transient,
+                record.decision, record.error[:300],
+            )
+            await self._event_bus.publish(Event(
+                type=EventType.FAILURE_DECIDED,
+                data={"mission_id": state.mission_id, **record.to_dict()},
+                source="coordinator",
+            ))
+
+        if action == RETRY:
+            self._reset_for_retry(state, {r.task_id for r in records})
+            self._persist_state(state)
+            return True
+
+        state.status = (
+            MissionStatus.ESCALATED if action == ESCALATE else MissionStatus.FAILED
+        )
+        summary = "; ".join(
+            f"{r.task_id}: {r.error[:200]}" for r in records
+        )
+        if action == ESCALATE:
+            # Its own key, not bond_gate_blocked: that one means "BOND would
+            # not approve the plan", and resolving it resets the BOND task.
+            # Cleared by orchestration.escalation.resolve_mission_escalation
+            # so a resolved mission does not resume carrying a stale reason.
+            state.metadata["failure_block"] = (
+                f"Task failure needs a human before this can resume: {summary}"
+            )
+        self._persist_state(state)
+        await self._event_bus.publish(Event(
+            type=EventType.MISSION_FAILED,
+            data={
+                "mission_id": state.mission_id,
+                "error": f"Task failure ({action}) blocked downstream tasks — {summary}",
+            },
+            source="coordinator",
+        ))
+        return False
+
+    def _reset_for_retry(self, state: MissionState, failed_ids: set[str]) -> None:
+        """Put a batch back the way it was before the failed attempt.
+
+        The failed tasks go back to PENDING, and so does everything
+        ``_block_dependents`` marked BLOCKED on their account — a dependent
+        left BLOCKED would stay blocked through a successful retry and fail the
+        mission at ``_finalize_mission`` instead, which treats BLOCKED as
+        failure.
+        """
+        for task in state.tasks.values():
+            if task.id in failed_ids or task.status == TaskStatus.BLOCKED:
+                task.status = TaskStatus.PENDING
+                task.error = None
+                task.completed_at = None
+
     def _block_dependents(self, state: MissionState, failed_ids: set[str]) -> list[str]:
         """Mark every transitive downstream task blocked after a failed stage."""
         blocked = set(failed_ids)
@@ -826,4 +913,13 @@ class Coordinator:
         # re-ask M and risk rebuilding a different-shaped DAG.
         if "trivial" in state.metadata:
             payload["trivial"] = bool(state.metadata["trivial"])
+        # The failure history is what the decision table counts attempts from,
+        # so it has to be durable: resume puts a FAILED task back to PENDING
+        # (cli.commands._rehydrate_from_execution_state), and without the count
+        # a mission could be resumed into retrying the same task forever. It
+        # doubles as the record of what was decided and why.
+        if state.metadata.get("failures"):
+            payload["failures"] = state.metadata["failures"]
+        if "failure_block" in state.metadata:
+            payload["failure_block"] = state.metadata["failure_block"]
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

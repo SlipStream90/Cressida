@@ -345,6 +345,13 @@ class TaskExecutor:
     async def execute_task(self, task: Task, state: MissionState) -> None:
         task.status = TaskStatus.IN_PROGRESS
         task.started_at = datetime.now()
+        # Whether this run's failure (if it fails) looks like someone else's
+        # outage. Set here so every failure path below carries an answer, and
+        # overwritten only where the error is actually classified. The
+        # coordinator's decision table reads it off the task rather than
+        # re-classifying task.error with a second copy of the same markers —
+        # see orchestration/failures.FailureRecord.from_task.
+        task.metadata["transient_failure"] = False
         role = task.agent
         if role is None:
             try:
@@ -435,7 +442,8 @@ class TaskExecutor:
 
             except Exception as e:
                 error_str = str(e)
-                if attempt < max_transient_retries and self._is_transient_failure(error_str):
+                task.metadata["transient_failure"] = self._is_transient_failure(error_str)
+                if attempt < max_transient_retries and task.metadata["transient_failure"]:
                     attempt += 1
                     delay = self._retry_delay * (2 ** (attempt - 1))
                     await self._event_bus.publish(Event(

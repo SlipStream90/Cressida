@@ -58,4 +58,7 @@ def test_resolve_resets_completed_bond_task_to_pending(tmp_path, monkeypatch):
 def test_resolve_is_noop_safe_with_no_state_at_all(tmp_path, monkeypatch):
     monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path))
     result = resolve_mission_escalation("mission_never_existed", "whatever", resolved_by="test")
-    assert result == {"escalations_resolved": [], "bond_task_reset": False}
+    assert result == {
+        "escalations_resolved": [], "bond_task_reset": False,
+        "failure_block_cleared": False,
+    }
