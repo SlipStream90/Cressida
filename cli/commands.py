@@ -500,6 +500,11 @@ def _rehydrate_from_execution_state(state: MissionState, mission_id: str) -> boo
         state.metadata["failures"] = list(failures)
         print(f"[commands] resume: {len(failures)} earlier task failure(s) on record")
 
+    # Fix rounds already spent, or the round cap would start over on every
+    # resume (see Coordinator._persist_state).
+    if payload.get("review_rounds"):
+        state.metadata["review_rounds"] = int(payload["review_rounds"])
+
     # Tasks the last run added to the live graph (Coordinator.extend_graph) —
     # review fix rounds, most often. _build_mission_state is a pure function of
     # the brief and cannot know about them, so they have to be put back before

@@ -1113,4 +1113,12 @@ class Coordinator:
         # applied to nothing.
         if state.metadata.get("added_tasks"):
             payload["added_tasks"] = state.metadata["added_tasks"]
+        # How many fix rounds have been spent. Durable for the same reason the
+        # failure attempt count is: the round cap is counted in metadata, and a
+        # resume that read zero would grant a mission a fresh set of rounds
+        # every time it was resumed — an unbounded loop assembled out of
+        # individually bounded runs. Observed empty in execution_state.json on
+        # the first live fix round, which is what prompted this.
+        if state.metadata.get("review_rounds"):
+            payload["review_rounds"] = state.metadata["review_rounds"]
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

@@ -193,3 +193,37 @@ def test_the_gate_can_be_switched_off(monkeypatch):
     assert review.enabled() is False
     monkeypatch.delenv("CRESSIDA_REVIEW_LOOP")
     assert review.enabled() is True
+
+
+def test_the_round_count_survives_a_resume(tmp_path, monkeypatch):
+    """Found on the first live fix round: review_rounds was set in metadata but
+    never persisted, so a resumed mission read zero and was granted a fresh set
+    of rounds — an unbounded loop assembled out of individually bounded runs."""
+    monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path / "missions"))
+    monkeypatch.setenv("CRESSIDA_MAX_REVIEW_ROUNDS", "1")
+    mission_id = "mission_review_rounds_resume"
+    _write_report(
+        mission_id,
+        "RECOMMENDATION: NEEDS_FIXES\n\n## Outstanding Items\n- First thing\n",
+    )
+    state = _state(mission_id, tmp_path)
+    coord = _coord()
+    coord._build_graph(state)
+    assert asyncio.run(coord._handle_review(state, state.tasks["review"])) is True
+    assert state.metadata["review_rounds"] == 1
+
+    saved = json.loads((mission_dir(mission_id) / "execution_state.json").read_text(encoding="utf-8"))
+    assert saved["review_rounds"] == 1
+
+    # Resume: same mission, round 1 already spent, cap is 1.
+    from cressida.cli.commands import _rehydrate_from_execution_state
+    resumed = _state(mission_id, tmp_path)
+    _rehydrate_from_execution_state(resumed, mission_id)
+    assert resumed.metadata["review_rounds"] == 1
+
+    coord2 = _coord()
+    coord2._build_graph(resumed)
+    # Its review is still unhappy, but the budget is gone.
+    assert asyncio.run(coord2._handle_review(resumed, resumed.tasks["review"])) is False
+    assert resumed.status == MissionStatus.FAILED
+    assert resumed.metadata["review_loop_exhausted"] is True
