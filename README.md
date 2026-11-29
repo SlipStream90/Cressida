@@ -220,7 +220,12 @@ graph TD
     ROOK --> REVIEW
     BOOTHROYD --> REVIEW
     REVIEW --> R
+    REVIEW -->|needs fixes| BRANCH
 ```
+
+`REVIEW -> BRANCH` is not a fixed edge: a `NEEDS_FIXES` verdict adds the fix
+and the re-review to the running mission's graph. See
+[Code Review Gate](#code-review-gate).
 
 ---
 
@@ -286,13 +291,65 @@ Escalated missions wait for a decision:
 cressida resolve-escalation mission_id "Approved"
 ```
 
+## Gate verdicts are read from a schema, not from prose
+
+A gate is only as good as its ability to read its own verdict. BOND and REVIEW
+are asked for a JSON object matching a declared schema — `--json-schema` on
+Claude Code, `exec --output-schema` on Codex — and the response is validated
+with Pydantic before anything acts on it. An invalid response is retried once
+with the validation error quoted back; the markdown report remains the
+fallback, because only some CLIs can request a schema at all.
+
+Both flags belong to other projects' CLIs, and an unknown flag is fatal rather
+than ignored, so each CLI's own `--help` is read once per process before the
+flag is used. A CLI that has dropped it loses the structured channel and falls
+back to the report, instead of failing every gate task before it reads its
+prompt.
+
+Whichever channel answers, the verdict is written to disk in the form the
+other one expects. Asked for a schema, an agent can stop writing the report it
+was told to write — observed when its sandbox denied the write — and
+`task.output` is not persisted, so without this a resumed mission would re-read
+an artifact that no longer holds a verdict.
+
+---
+
+# Code Review Gate
+
+When REVIEW finishes, its verdict is acted on inside the mission that produced
+it:
+
+```mermaid
+flowchart TD
+    Implementation --> REVIEW{REVIEW}
+    REVIEW -->|Approved| Done[Mission completes]
+    REVIEW -->|Needs fixes| Fix[BRANCH fixes the findings]
+    Fix --> Again{REVIEW again}
+    Again -->|Approved| Done
+    Again -->|Needs fixes| Fix
+    REVIEW -->|Unreadable verdict| Stop[Mission stops for a human]
+```
+
+A `NEEDS_FIXES` verdict adds two tasks to the *running* mission — BRANCH fixes
+the enumerated findings, REVIEW looks again — and the coordinator's scheduling
+loop picks them up like any other work. They are ordinary tasks, so they are
+persisted, resumable, failure-decided and on the live event stream. Each round
+writes its own `review_report_round<N>.md`, so what a round was asked to fix
+survives next to the judgement that followed it.
+
+Round cap via `CRESSIDA_MAX_REVIEW_ROUNDS` (default 3), counted on disk so a
+resume cannot hand a mission a fresh budget; `CRESSIDA_REVIEW_LOOP=0` runs the
+review but acts on nothing. A verdict the parser cannot read, or a
+`NEEDS_FIXES` with no items to act on, stops the mission for a human rather
+than spending the budget on a formatting problem.
+
 ---
 
 # Reliability & Live Monitoring
 
 ## Live progress, no polling
 
-Every mission — headless (e.g. driven from opencode or Claude Code via MCP) or interactive — writes `missions/<id>/live_events.jsonl` as it runs: one line per event, the moment it happens. That includes mission-level lifecycle (task started/completed/failed, phase changes, gate decisions) *and* intra-task tool activity — every file read, edit, and bash command an agent runs shows up live, the same way Claude Code's own interactive CLI shows its tool use as it happens, instead of only the before/after of a whole task. `cressida watch` tails that file instead of repeatedly calling `mission_status`:
+Every mission — headless (e.g. driven from opencode or Claude Code via MCP) or interactive — writes `missions/<id>/live_events.jsonl` as it runs: one line per event, the moment it happens. That includes mission-level lifecycle (task started/completed/failed, phase changes, gate verdicts, and what the failure decision table chose to do about a failed task) *and* intra-task tool activity — every file read, edit, and bash command an agent runs shows up live, the same way Claude Code's own interactive CLI shows its tool use as it happens, instead of only the before/after of a whole task. `cressida watch` tails that file instead of repeatedly calling `mission_status`:
 
 ```bash
 cressida watch                      # auto-attaches to the most recently active mission
@@ -301,10 +358,43 @@ cressida watch 20260810-url-shortener-01 --tail 30 --poll-interval 0.5
 
 It shows the mission's current phase, a scrolling tail of recent events (including which tool is running right now, e.g. `-> BRANCH calling bash({"command": "npm test"})`), and a "Ns since last event" heartbeat — so a long-running task reads as "still working on X" instead of looking indistinguishable from a hang. This works across every provider — the native Anthropic agent and the OpenAI/Gemini/Groq/Ollama providers stream it directly from their own tool-use loop, and the CLI-subprocess providers (Claude Code, OpenCode, Codex, Kilo Code) surface it from their own JSON/JSONL event streams where the underlying CLI exposes one. It's purely observational: the extra events are published on a best-effort side channel that can never change a task's result, output, or control flow, under any provider. When Cressida spawns a mission via its MCP server, three ways to watch it coexist, and you can use any combination: `cressida watch <mission_id>` is the primary, always-available live view; `mission_status(mission_id)` still works for plain polling; and passing `show_window=true` to `run_mission` also opens a visible console window with the mission subprocess's raw output (Windows only). By default no window opens — the mission runs hidden and `cressida watch` is the main way to see it live.
 
-## Automatic retry and resume
+## A failed task is a decision, not the end of the mission
 
-- **Transient-failure retry** — task execution retries automatically (2 retries, exponential backoff) for the transient process-termination exit-code class seen under Windows job-object/console kills, instead of writing off the whole mission on an environmental blip.
-- **BOND gate hardening** — the approval gate always prefers BOND's structured JSON decision over free-text markdown when both exist (rather than racing on file-modification time), and logs a warning whenever it has to fall back to markdown parsing at all.
+A task that fails no longer fails the mission by itself. It produces a record —
+which task, what went wrong, whether it looks transient, how many times it has
+already failed — and a rule table decides what happens next:
+
+| | |
+|---|---|
+| attempts left | **retry** the task, guards and all |
+| out of attempts, transient | **escalate** — something outside the mission is broken |
+| out of attempts, real | **fail**, as before |
+
+The two retry tiers nest. Inside a task, the executor retries a transient error
+twice with exponential backoff — 3 attempts in all (process-termination exit codes from
+Windows job-object kills, and the upstream gateway timeouts a routing proxy
+returns when a model buffers its reasoning past the idle limit). Outside it,
+the coordinator re-runs the whole task — which is what finally gave the
+artifact guards a retry, since "returned without producing usable output" fails
+with a bare return *inside* the executor's own loop.
+
+Escalation beats failure when the cause is external: the completed phases stay
+live, `cressida resolve-escalation` unblocks the mission, and a resume carries
+on. Every record lands in `execution_state.json`, and the attempt count is read
+from there rather than from memory — a resume deliberately re-runs FAILED
+tasks, so without a durable count a mission could be resumed into retrying
+forever.
+
+- **A graph that can grow** — the DAG is built once, then scheduled one batch
+  at a time off the live graph, so a mission can add work it only discovers
+  while running (a review that wants fixes, a plan that needs another step).
+  Extensions are cycle-checked and rejected whole, and added tasks are
+  persisted — a resume rebuilds the DAG from the brief, which by definition
+  knows nothing about them.
+- **BOND gate hardening** — the gate reads a schema-validated decision where
+  the provider can give one and falls back to BOND's decision file otherwise,
+  logging which channel answered; the dangerous-keyword filter runs on both
+  paths, so neither channel can widen what an approval grants.
 - **Resume** — re-running `cressida run` with the same `--mission-id` rehydrates `execution_state.json`: tasks already COMPLETED are skipped, FAILED tasks are retried, and nothing already done gets re-run. A crashed or escalated mission doesn't mean starting over. The original brief is preserved across a resume, so re-run agents never end up working from a shorter "continue where you left off" string.
 - **One process per mission** — resuming a mission that is still actively running is refused rather than started alongside it. Two runs of one mission share a single `execution_state.json` and one set of output files, and nothing arbitrates between them; a terminal or stalled mission still resumes normally.
 - **Honest task state** — a mission records `IN_PROGRESS` and emits `task_started` the moment work begins, not at the first task boundary. On providers that only report tool activity once their CLI exits, this is the difference between "research is running" and a dashboard full of `PENDING` that looks identical to a dead process.
@@ -410,7 +500,9 @@ missions/
     ├── backlog.json
     ├── implementation/
     ├── review_report.md
-    ├── execution_state.json
+    ├── review_report_round1.md  # one per fix round — see Code Review Gate
+    ├── review_loop.json
+    ├── execution_state.json     # task statuses, failure decisions, tasks added while running
     └── live_events.jsonl        # live, append-only event log — see `cressida watch`
 ```
 
@@ -554,7 +646,8 @@ Each subsystem is independently replaceable.
 ```
 cressida/
 ├── agents/            specifications, constitution, prompts
-├── orchestration/      coordinator, dispatcher, scheduler, executor, dependency_graph
+├── orchestration/      coordinator, dispatcher, scheduler, executor, dependency_graph,
+│                       verdicts (gate schemas), failures (decision table), review (gate)
 ├── core/providers/     anthropic, openai, gemini, groq, ollama, claude_cli, opencode, codex, kilocode
 ├── core/retrieval/     extraction, summarization, FAISS store, staleness-routed RAG
 ├── core/live_log.py    per-mission JSONL event sink (backs `cressida watch`)
