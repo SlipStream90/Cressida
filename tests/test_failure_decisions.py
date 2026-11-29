@@ -99,6 +99,16 @@ class _MockAgent:
             target = project_dir(state)
             target.mkdir(parents=True, exist_ok=True)
             (target / "mock_output.txt").write_text("mock", encoding="utf-8")
+        elif self.role == AgentRole.REVIEW:
+            # The review gate runs inside the mission now (see
+            # Coordinator._handle_review), so a mock REVIEW has to produce a
+            # parseable verdict for the same reason mock BOND has to produce a
+            # decision — "mock artifact for review" reads as UNKNOWN, which
+            # blocks the mission by design.
+            from cressida.orchestration.review import report_path
+            path = report_path(task, state.mission_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# Mock review\n\nRECOMMENDATION: APPROVED\n", encoding="utf-8")
         for raw in task.metadata.get("writes", []):
             path = resolve_mission_artifact_path(
                 raw.replace("<mission_id>", state.mission_id), state.mission_id

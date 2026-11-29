@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from cressida.core.events import Event, EventBus, EventType
-from cressida.core.paths import cressida_home, mission_dir
+from cressida.core.paths import cressida_home, mission_dir, project_dir
 from cressida.core.providers.claude_cli_agent import filter_dynamic_tools
 from cressida.core.registry import AgentRegistry
 from cressida.core.types import AgentRole, MissionState, MissionStatus, Task, TaskStatus
@@ -18,6 +18,7 @@ from cressida.state.shared_state import SharedState
 from cressida.learning import Curator, PlaybookStore, ReflectionEngine, SkillSynthesizer
 
 from .dependency_graph import CyclicDependencyError, DependencyGraph
+from . import review
 from .failures import ESCALATE, RETRY, FailureRecord, decide_batch
 from .verdicts import BondDecision, extract_json_object, parse_verdict
 from .dispatcher import Dispatcher
@@ -129,8 +130,18 @@ class Coordinator:
                     )
                     return state
 
-            for batch_idx, batch in enumerate(schedule.parallel_batches):
-                batch_tasks = [state.tasks[tid] for tid in batch if tid in state.tasks]
+            # Scheduled one batch at a time off the live graph rather than
+            # walking schedule.parallel_batches, which was computed once up
+            # front and could not see a task added later. `schedule` above is
+            # still what gets recorded as the plan; it is no longer the thing
+            # being iterated.
+            batch_idx = -1
+            while True:
+                batch_idx += 1
+                batch = self._next_batch(state)
+                if not batch:
+                    break
+                batch_tasks = [state.tasks[tid] for tid in batch]
                 # Re-runs the batch while the decision table says RETRY. The
                 # loop is bounded by the attempt count carried in
                 # state.metadata["failures"], which is persisted, so a resumed
@@ -145,6 +156,14 @@ class Coordinator:
                     # precondition failure invalidates every downstream
                     # handoff, so nothing further in the schedule may run.
                     return state
+
+                reviews = [
+                    t for t in batch_tasks
+                    if t.agent == AgentRole.REVIEW and t.status == TaskStatus.COMPLETED
+                ]
+                if reviews and review.enabled():
+                    if not await self._handle_review(state, reviews[-1]):
+                        return state
 
                 if any(t.agent == AgentRole.BOND for t in batch_tasks):
                     approved, detail = self._check_bond_gate(state)
@@ -621,6 +640,77 @@ class Coordinator:
             for dep_id in task.depends_on:
                 self._graph.add_dependency(task_id, dep_id)
 
+    def extend_graph(self, state: MissionState, new_tasks: list[Task]) -> list[str]:
+        """Add tasks to a mission that is already running. Returns their ids.
+
+        The DAG used to be built once and walked as a precomputed list of
+        batches, so there was nowhere to put work a mission only discovers
+        halfway through — a review that wants fixes, a failure that needs a
+        different approach. Adding to the graph here and scheduling off it in
+        ``_next_batch`` is what makes that possible.
+
+        Rejected as a whole if it would make a cycle: a half-applied extension
+        would leave the graph unrunnable with no way back, and
+        ``topological_sort`` (which ``_next_batch`` does not call) would only
+        raise later, from somewhere that cannot say what caused it.
+
+        Also recorded in ``state.metadata["added_tasks"]`` so
+        ``_persist_state`` can write them out — a resume rebuilds the DAG from
+        the brief, which by definition does not know about anything added
+        here.
+        """
+        if not new_tasks:
+            return []
+        fresh = [t for t in new_tasks if t.id not in state.tasks]
+        for task in fresh:
+            self._graph.add_node(
+                task.id,
+                weight=task.priority.value if hasattr(task.priority, "value") else 50,
+            )
+            for dep_id in task.depends_on:
+                self._graph.add_dependency(task.id, dep_id)
+        try:
+            self._graph.topological_sort()
+        except CyclicDependencyError:
+            for task in fresh:
+                self._graph.remove_node(task.id)
+            raise
+
+        added = state.metadata.setdefault("added_tasks", [])
+        for task in fresh:
+            state.add_task(task)
+            added.append({
+                "id": task.id,
+                "name": task.name,
+                "description": task.description,
+                "agent": task.agent.value if task.agent else None,
+                "depends_on": list(task.depends_on),
+                "metadata": task.metadata,
+            })
+        _logger.info(
+            "mission %s: graph extended with %d task(s): %s",
+            state.mission_id, len(fresh), ", ".join(t.id for t in fresh),
+        )
+        return [t.id for t in fresh]
+
+    def _next_batch(self, state: MissionState) -> list[str]:
+        """The PENDING tasks whose dependencies have all completed.
+
+        Filtered to PENDING deliberately: ``get_ready_nodes`` returns anything
+        not completed, FAILED and BLOCKED included, and handing those back
+        would spin this loop forever on a task that cannot run. An empty list
+        is how the mission ends — either everything finished, or what is left
+        is waiting on something that never completed.
+        """
+        completed = {
+            tid for tid, task in state.tasks.items()
+            if task.status == TaskStatus.COMPLETED
+        }
+        return [
+            tid for tid in self._scheduler.get_next_batch(completed)
+            if tid in state.tasks and state.tasks[tid].status == TaskStatus.PENDING
+        ]
+
     async def _execute_batch(
         self,
         tasks: list[Task],
@@ -707,6 +797,101 @@ class Coordinator:
                 ))
 
         self._persist_state(state)
+
+    async def _handle_review(self, state: MissionState, task: Task) -> bool:
+        """Act on a finished code review. False means the mission stops here.
+
+        The review gate used to live outside the mission: the CLI ran the
+        mission to completion, read the verdict, and on NEEDS_FIXES built a
+        whole separate sub-mission per round with its own DAG, state file and
+        Coordinator — a second orchestrator in the CLI layer, where none of a
+        mission's own machinery (the failure decision table, resume, the event
+        stream) applied. Now that the graph can grow, a fix round is two more
+        tasks in the mission that asked for them, and this loop schedules them
+        like anything else.
+
+        An unreadable verdict, or NEEDS_FIXES with no items to act on, fails
+        the mission rather than looping: both are formatting problems, and
+        spending the fix budget on one leaves the real findings unaddressed.
+        """
+        verdict, outstanding = review.read_verdict(task, state.mission_id)
+        path = review.report_path(task, state.mission_id)
+        rounds = int(state.metadata.get("review_rounds", 0))
+
+        if verdict == review.APPROVED:
+            if rounds:
+                _logger.info(
+                    "mission %s: approved after %d fix round(s)", state.mission_id, rounds
+                )
+                review.record_round(
+                    state.mission_id, round=rounds, task_id=task.id,
+                    verdict=review.APPROVED, final=True,
+                )
+            return True
+
+        if verdict == review.UNKNOWN:
+            return await self._fail_review(
+                state, "review_loop_blocked",
+                f"No parseable review verdict in {path}; mission cannot be approved.",
+            )
+        if not outstanding.strip():
+            return await self._fail_review(
+                state, "review_loop_blocked",
+                "Review returned NEEDS_FIXES without parseable outstanding items.",
+            )
+        if rounds >= review.max_rounds():
+            state.metadata["review_loop_exhausted"] = True
+            state.metadata["review_loop_last_outstanding"] = outstanding
+            review.record_round(
+                state.mission_id, round=rounds, task_id=task.id,
+                verdict=review.NEEDS_FIXES, exhausted=True,
+                outstanding_preview=outstanding[:1000],
+            )
+            return await self._fail_review(
+                state, "review_loop_blocked",
+                f"Still not approved after {review.max_rounds()} fix round(s); "
+                "outstanding items are in metadata['review_loop_last_outstanding'].",
+            )
+
+        rounds += 1
+        state.metadata["review_rounds"] = rounds
+        # The same upstream context the first review had, minus the
+        # implementation dir and report this round replaces.
+        extra_reads = [
+            r for r in (task.metadata.get("reads") or [])
+            if "implementation" not in str(r) and "review_report" not in str(r)
+        ]
+        self.extend_graph(state, review.fix_round_tasks(
+            mission_id=state.mission_id,
+            round_num=rounds,
+            outstanding=outstanding,
+            source_review_task=task,
+            project_dir=str(state.metadata.get("project_dir") or project_dir(state)),
+            extra_reads=extra_reads,
+        ))
+        _logger.info(
+            "mission %s: review round %d queued to fix %d outstanding item(s)",
+            state.mission_id, rounds, len(outstanding.strip().splitlines()),
+        )
+        review.record_round(
+            state.mission_id, round=rounds, task_id=task.id,
+            verdict=review.NEEDS_FIXES, outstanding_preview=outstanding[:1000],
+            status="queued",
+        )
+        self._persist_state(state)
+        return True
+
+    async def _fail_review(self, state: MissionState, key: str, reason: str) -> bool:
+        state.status = MissionStatus.FAILED
+        state.metadata[key] = reason
+        self._persist_state(state)
+        _logger.error("mission %s: %s", state.mission_id, reason)
+        await self._event_bus.publish(Event(
+            type=EventType.MISSION_FAILED,
+            data={"mission_id": state.mission_id, "error": reason},
+            source="coordinator",
+        ))
+        return False
 
     async def _handle_batch_failures(
         self, state: MissionState, batch_tasks: list[Task], batch_idx: int,
@@ -922,4 +1107,10 @@ class Coordinator:
             payload["failures"] = state.metadata["failures"]
         if "failure_block" in state.metadata:
             payload["failure_block"] = state.metadata["failure_block"]
+        # Tasks added while the mission ran (see extend_graph). A resume
+        # rebuilds the DAG from the brief, which cannot know about these, so
+        # without this the overlay would drop them and their statuses would be
+        # applied to nothing.
+        if state.metadata.get("added_tasks"):
+            payload["added_tasks"] = state.metadata["added_tasks"]
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

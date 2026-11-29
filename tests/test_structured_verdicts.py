@@ -4,11 +4,11 @@ import json
 
 import pytest
 
-from cressida.cli.commands import (
-    _build_mission_state,
-    _parse_review_verdict,
-    _persist_structured_report,
-    _structured_review_verdict,
+from cressida.cli.commands import _build_mission_state
+from cressida.orchestration.review import (
+    parse_report as _parse_review_verdict,
+    persist_report as _persist_structured_report,
+    structured_verdict,
 )
 from cressida.core.providers.base import structured_retry_note
 from cressida.core.types import AgentRole, MissionState, MissionStatus, Task, TaskStatus
@@ -208,6 +208,10 @@ def test_a_missing_bond_task_falls_back():
 # ── The review loop prefers the structured channel ───────────────────────────
 
 
+def _review_task(output):
+    return _review_state(output).tasks["review"]
+
+
 def _review_state(output):
     state = MissionState(mission_id="mission_sv3", brief="b", status=MissionStatus.IN_PROGRESS)
     task = Task(id="review", name="REVIEW", description="d", agent=AgentRole.REVIEW)
@@ -219,7 +223,7 @@ def _review_state(output):
 
 def test_structured_review_approval_is_read_directly():
     state = _review_state(json.dumps({"verdict": "APPROVED", "findings": []}))
-    assert _structured_review_verdict(state) == ("APPROVED", "")
+    assert structured_verdict(state.tasks['review']) == ("APPROVED", "")
 
 
 def test_structured_needs_fixes_carries_its_findings():
@@ -227,13 +231,13 @@ def test_structured_needs_fixes_carries_its_findings():
         "verdict": "NEEDS_FIXES",
         "findings": [{"severity": "HIGH", "file": "a.py", "issue": "unused import", "fix": "remove it"}],
     }))
-    verdict, outstanding = _structured_review_verdict(state)
+    verdict, outstanding = structured_verdict(state.tasks['review'])
     assert verdict == "NEEDS_FIXES"
     assert "unused import" in outstanding
 
 
 def test_prose_review_output_falls_back_to_the_report():
-    assert _structured_review_verdict(_review_state("RECOMMENDATION: APPROVED")) is None
+    assert structured_verdict(_review_task("RECOMMENDATION: APPROVED")) is None
 
 
 # ── Wiring ───────────────────────────────────────────────────────────────────
@@ -418,7 +422,7 @@ def test_the_persisted_report_is_what_a_resume_reads(tmp_path):
     report.write_text(json.dumps(payload), encoding="utf-8")
     assert _parse_review_verdict(report)[0] == "UNKNOWN"
 
-    verdict, outstanding = _structured_review_verdict(_review_state(json.dumps(payload)))
+    verdict, outstanding = structured_verdict(_review_task(json.dumps(payload)))
     _persist_structured_report(report, verdict, outstanding)
 
     # task.output is gone on a resume; the artifact alone must still say fix it.

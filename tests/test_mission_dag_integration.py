@@ -52,6 +52,16 @@ class _MockAgent:
             target = project_dir(state)
             target.mkdir(parents=True, exist_ok=True)
             (target / "mock_output.txt").write_text("mock implementation output", encoding="utf-8")
+        elif self.role == AgentRole.REVIEW:
+            # The review gate runs inside the mission now (see
+            # Coordinator._handle_review), so a mock REVIEW has to produce a
+            # parseable verdict for the same reason mock BOND has to produce a
+            # decision — "mock artifact for review" reads as UNKNOWN, which
+            # blocks the mission by design.
+            from cressida.orchestration.review import report_path
+            path = report_path(task, state.mission_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# Mock review\n\nRECOMMENDATION: APPROVED\n", encoding="utf-8")
         if task.metadata.get("writes"):
             from cressida.core.paths import resolve_mission_artifact_path
             for raw_path in task.metadata["writes"]:
@@ -225,3 +235,62 @@ async def test_upstream_failure_blocks_all_descendants(tmp_path, monkeypatch):
     assert result.tasks["architecture"].status == TaskStatus.BLOCKED
     assert result.tasks["implementation"].status == TaskStatus.BLOCKED
     assert not (project / "mock_output.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_wants_fixes_runs_a_fix_round_in_the_same_mission(tmp_path, monkeypatch):
+    """The whole point of #3 and #4 together: a NEEDS_FIXES verdict adds tasks
+    to the running graph and the mission's own loop schedules them, instead of
+    the CLI building a separate `<root>_fix1` sub-mission afterwards."""
+    monkeypatch.setenv("CRESSIDA_MISSIONS_DIR", str(tmp_path / "missions"))
+    mission_id = "mission_dag_review_round"
+    project = tmp_path / "project"
+    project.mkdir()
+
+    class _UnhappyThenHappyReview(_MockAgent):
+        """Asks for fixes once, approves the round that follows."""
+
+        seen: list[str] = []
+
+        async def execute(self, state, task, event_bus=None):
+            if self.role != AgentRole.REVIEW:
+                return await super().execute(state, task, event_bus)
+            from cressida.orchestration.review import report_path
+            _UnhappyThenHappyReview.seen.append(task.id)
+            path = report_path(task, state.mission_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if len(_UnhappyThenHappyReview.seen) == 1:
+                path.write_text(
+                    "# Review\n\nRECOMMENDATION: NEEDS_FIXES\n\n"
+                    "## Outstanding Items\n- The missing-file case is unhandled\n",
+                    encoding="utf-8")
+            else:
+                path.write_text("# Review\n\nRECOMMENDATION: APPROVED\n", encoding="utf-8")
+            return f"reviewed {task.id}"
+
+    _UnhappyThenHappyReview.seen = []
+    registry = AgentRegistry()
+    for role in AgentRole:
+        registry.register(_UnhappyThenHappyReview(role))
+
+    state = _build_mission_state(mission_id, "build a small utility", target_dir=str(project), trivial=True)
+    result = await Coordinator(registry, EventBus(), MemorySystem()).run_mission(state)
+
+    assert result.status == MissionStatus.COMPLETED, [
+        (t.id, t.status, t.error) for t in result.tasks.values() if t.error
+    ]
+    # One round, run inside this mission — no <root>_fix1 directory anywhere.
+    assert result.metadata["review_rounds"] == 1
+    assert _UnhappyThenHappyReview.seen == ["review", "review_1"]
+    assert result.tasks["implementation_fix_1"].status == TaskStatus.COMPLETED
+    assert result.tasks["review_1"].status == TaskStatus.COMPLETED
+    assert not (mission_dir(mission_id).parent / f"{mission_id}_fix1").exists()
+
+    # Each round kept its own report, so what round 1 was asked to fix is still
+    # on the record next to what it was judged on afterwards.
+    assert (mission_dir(mission_id) / "review_report.md").exists()
+    assert (mission_dir(mission_id) / "review_report_round1.md").exists()
+
+    saved = json.loads((mission_dir(mission_id) / "execution_state.json").read_text(encoding="utf-8"))
+    assert [t["id"] for t in saved["added_tasks"]] == ["implementation_fix_1", "review_1"]
+    assert saved["tasks"]["review_1"]["status"] == "COMPLETED"
